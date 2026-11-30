@@ -1,122 +1,58 @@
 # RetailIQ - git push guide
 
-## Status (20 Oct 2026, latest sync)
+## Status (30 Nov 2026, v9 sync)
 
-The latest fixes are committed in this git pack:
+The pack in `your_files/retailiq-git/` now carries the current Muse artifact
+source (v9): the outlet tab fix, the AI Operations Agent (Ask RetailIQ chat
+with owner alerts, confirm-first write proposals, custom date ranges), the
+light-only monochrome UI, the Command Center redesign, and the scroll /
+chat-page fix. This folder is a git repo on branch `main`; the sync is
+committed here. GitHub sign-in only exists on your PC, so the push itself
+runs there. No password or token is stored in this repo: the only embedded
+key is the public Supabase anon key (same as the previous export); the
+service-role key is read from the environment only.
 
-- Folder: `your_files/retailiq-git/` (git repo, branch `main`)
-- Production repo clone: `~/workspace/retailiq-push/` (same fix, on top of
-  production `98bc338`)
+What changed versus the Oct 20 pack:
 
-This workspace itself is not a git repo and GitHub CLI is not signed in here,
-so the push runs from your PC, where you are logged in to GitHub as Sonu-mj.
-No password or token is stored in this app or in the repo.
-
-## Fixed in this sync - demo login shown on the sign-in screen
-
-For visitors arriving from the resume / LinkedIn link, the sign-in screen
-now shows a clear demo box above the normal form:
-
-- Labelled "Demo / viewing account", with the note that it is for people
-  who arrived from the resume or LinkedIn and just want to look around.
-- Shows exactly: Email: demo@gmail.com and Password: password123.
-- A "View the demo" button fills both sign-in fields in one tap; the
-  visitor then presses the normal Sign In button. The regular sign-in
-  form is unchanged for real users.
-
-What changed:
-
-- `client/src/Phase7.tsx` - shared file, copied verbatim. `AccessGate`
-  gains the demo box (login mode only) and a `fillDemo` handler that sets
-  the email and password state to the demo credentials.
-- `client/src/theme.css` - shared file, copied verbatim. Styles for
-  `.demo-box` and its rows/button, appended to the Phase 7 auth block.
-- Repo-variant files untouched this round: `server/src/privileged.ts`,
-  `server/src/supabaseDb.ts`, `client/src/api.ts`,
-  `client/src/supabaseAuth.ts`. No server change, so `api/actions.js`
-  is unchanged; Vercel rebuilds the client from source on push.
-
-Verified before commit: the Muse artifact build passes; the audit captures
-(desktop and mobile) show the demo box with the exact credentials and the
-unchanged form below it; a probe click on "View the demo" filled Email
-with demo@gmail.com and the password field (masked); repo typecheck
-(`npm run typecheck`) passes in the production clone. The demo account
-itself (demo@gmail.com, Manager for Bangalore Outlet 01) is set up
-separately in Supabase - the parent pushes only after that sign-in is
-verified live.
-
-## Fixed in the previous sync - forecast generation is now asynchronous
-
-Live proof from the previous build (production c91e035, three Train attempts
-20 Oct, 10:30-10:33 pm IST): every attempt ended with "The forecast service
-did not respond within 45 seconds" while Render's logs showed
-POST /forecast/generate returning 200 OK - the computation finishes on
-Render, it just takes ~45s-2min on the free 0.1 CPU instance (a warm instance
-still exceeded 45s, so it is compute time, not only cold start). No single
-request can wait that long inside Vercel's 60-second function limit.
-
-What changed:
-
-- `ml-service/main.py` - shared file, copied verbatim. New asynchronous job
-  endpoints: `POST /forecast/jobs` returns 202 with a job id immediately and
-  computes on a background thread; `GET /forecast/jobs/{id}` returns
-  running/completed/failed plus the full forecast result when done (404 with
-  an honest message if the job expired or the service restarted). The sync
-  `POST /forecast/generate` endpoint is unchanged for compatibility.
-- `ml-service/forecast_model.py` - shared file, copied verbatim. Bonus
-  speedup only: boosting iterations 240 -> 160. Model version unchanged.
-- `server/src/actions.ts` - shared file, copied verbatim.
-  `generateDemandForecast` now only starts the job (or reports
-  `starting` while the service wakes, or completes inline on hosts with a
-  local runner) and returns the job id. New `pollDemandForecast` action:
-  each poll is one short service request; when the job completes it persists
-  the forecasts and staff plans with the same bulk writes as before, under a
-  deterministic run id (`FCJ_<job id>`) so a repeated poll cannot write the
-  run twice. Failed and insufficient-data jobs record their real state.
-- `server/src/privileged.ts` - **repo-variant file, edited in place** (kept
-  the repo variant: no local Python runners, sql.js data bridge): new
-  `startDemandForecastJob` / `pollDemandForecastJob` contracts (30s each)
-  whose remote calls use a 12-second budget. A start that times out, hits a
-  5xx, or 404s (old service build still deploying) reads as `starting`, not
-  a failure; a poll that times out reads as still `running`. The legacy sync
-  forecast contract and the anomaly path are untouched.
-  `server/.generated/privileged.contract.ts` regenerated to match (start-job
-  timeout 30s in this variant; the Muse artifact copy keeps 120s for its
-  local-runner path).
-- `client/src/Demand.tsx` - shared file, copied verbatim. Train & generate
-  forecast now runs a start-retry loop (up to 40 short attempts while the
-  service starts) followed by a poll loop (every 4s, up to ~6 minutes),
-  showing progress in a banner: service starting / generating / updated /
-  unavailable with the real message. No single page request waits on the
-  computation.
+- `client/src/**` - copied verbatim from the artifact, including the new
+  `AgentChat.tsx` (Ask RetailIQ), the redesigned `CommandCenter.tsx`,
+  the light-only `theme.css`, and the pinned-light `client/index.html`.
+  Two files keep their repo tweaks: `api.ts` and `supabaseAuth.ts` use
+  `import type { Actions }` and `endpoint:"/api/actions"`.
+- `server/src/actions.ts`, `schema.ts`, `profitability.ts`, `safeUuid.ts` -
+  copied verbatim (65 actions, including `askOperationsAgent`,
+  `planAgentWrite`/`executeAgentWrite`/`cancelAgentProposal`,
+  `getOwnerAlerts`/`runOwnerAlertCheck`/`dispatchOwnerAlerts`).
+- `server/src/privileged.ts` - **repo variant, kept**: sql.js adapter
+  instead of `bun:sqlite`, no local Python runners, 45-second remote
+  forecast budget. Ported in from the artifact: the new `scanOwnerAlerts`
+  and `alertScanStatus` contracts and handlers (verbatim). The data
+  bridge keeps the repo's ISO-text date handling, paired with the repo
+  `supabaseDb.ts` (unchanged).
+- `server/.generated/privileged.contract.ts` - regenerated from the new
+  contracts, with the repo's 30-second `startDemandForecastJob` timeout.
+- `drizzle/` - new migrations `0012_owner_alert_dispatches.sql` and
+  `0013_agent_write_proposals.sql` added; journal updated.
+- `vendor/space-sdk` - two additions so the new source builds on Vercel:
+  (1) `description` support on action definitions, mirroring the current
+  SDK's `server-contract` (types + runtime passthrough);
+  (2) a `./fields` export whose `actionFields()` returns the form-input
+  attributes generated from the current `server/src/actions.ts` request
+  schemas with the SDK's own `describeRequest` logic - the same expansion
+  the Muse build performs for the `actionFields` macro. Regenerate it
+  when request schemas change.
 - `api/actions.js` - rebuilt bundle from the sources above.
+- `supabase/`, `ml-service/`, `space.json`, `tsconfig.base.json`,
+  `README.md`, `retailiq_supabase_cutover.sql` - copied verbatim.
 
 Verified before commit: repo typecheck passes; repo build
-(`npm run vercel-build`) passes; the bundle contains `/forecast/jobs`,
-`pollDemandForecast`, and the 12s job-request budget; both ML fixture tests
-pass; and the job flow was exercised end to end against the real FastAPI
-service (fixture payload): POST /forecast/jobs returned in 0.04s, the job
-completed after polling with 336 forecasts, and an unknown job id returns
-404. Pack consistency: `server/src/actions.ts`, `client/src/Demand.tsx`,
-and `ml-service/*` match the artifact source; `server/src/privileged.ts`,
-`server/.generated/privileged.contract.ts`, and `api/actions.js` match the
-production repo clone.
-
-## Watch after the GitHub push (Render redeploy)
-
-- The `ml-service` changes auto-redeploy on Render when the push lands.
-  During that redeploy the service restarts: any forecast job in flight is
-  lost (polls then read a clear "job no longer available - start again"
-  failure, never a hang), and the first Train click afterwards may spend
-  ~a minute in the "service is starting up - retrying" state while the new
-  build boots and the free instance wakes. That is expected, not an error.
-- Confirm the redeploy picked up the new code before judging a Train run:
-  `GET /forecast/jobs/<random>` should return 404 (unknown job) rather than
-  the whole route 404ing without the jobs payload shape; a Train run should
-  then show "Forecast is generating" and finish with real forecast rows.
-- Vercel redeploys the app from the same push; the new `pollDemandForecast`
-  action must be live before the new Demand page can finish a run, so judge
-  the flow only after both deploys settle.
+(`npm run vercel-build`) passes; the bundle contains the new alert-scan
+contracts and the agent actions; the client bundle contains the generated
+field attributes; both ML fixture tests pass (`forecast fixture pipeline:
+ok`; anomaly demo `PASS`). On Vercel there is no Muse runtime, so the
+agent chat and alert dispatch return their explicit "AI service
+unavailable" responses there instead of answers; everything else works
+as in the previous deployment.
 
 ## Push steps (on your PC)
 

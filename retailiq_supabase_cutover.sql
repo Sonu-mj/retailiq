@@ -1,0 +1,10 @@
+-- RETIRED: the 2026-09-27 base snapshot was already applied to Supabase.
+-- Do not run an old snapshot again: it contained rows later removed during the
+-- production-readiness pass.
+--
+-- For the production schema/RPC patch, run:
+--   supabase/go_live_cutover.sql
+--
+-- Newer managed-store records must be reconciled by ID and updated_at against
+-- the target Supabase project before traffic is switched. The application
+-- itself never deletes Supabase rows during this cutover.

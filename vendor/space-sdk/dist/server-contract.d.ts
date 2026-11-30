@@ -133,12 +133,15 @@ export interface ActionDefinition<TCtx extends PortableCtx = PortableCtx, Req ex
     readonly __brand: typeof ACTION_BRAND;
     readonly request: Req;
     readonly response: Res;
+    readonly description?: string;
     readonly privileged?: readonly PrivilegedContract[];
     readonly handler: (ctx: TCtx, args: z.infer<Req>) => Promise<z.infer<Res>>;
 }
 export type ActionFactoryInput<TCtx extends PortableCtx, Req extends z.ZodType, Res extends z.ZodType> = {
     request: Req;
     response: Res;
+    /** One sentence telling the user's agent what the action does. */
+    description?: string;
     privileged?: readonly PrivilegedContract[];
     handler: (ctx: TCtx, args: z.infer<Req>) => Promise<z.infer<Res>>;
 };

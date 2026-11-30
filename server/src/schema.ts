@@ -211,6 +211,29 @@ export const offers = sqliteTable("offers", {
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 }, (table) => [index("offers_active_dates_idx").on(table.isActive, table.startDate, table.endDate), index("offers_product_idx").on(table.productId), index("offers_category_idx").on(table.categoryId)]);
 
+// Local bookkeeping for the owner-alert dispatcher: one row per alert key
+// already sent to the owner, so the same anomaly or emergency is not pinged
+// repeatedly. Lives only in the managed app database, never in Supabase.
+export const alertDispatches = sqliteTable("alert_dispatches", {
+  key: text("key").primaryKey(),
+  severity: text("severity").notNull(),
+  dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Confirm-first write proposals for the AI agent: planAgentWrite stores the
+// validated change here, and executeAgentWrite only runs a pending, unexpired
+// proposal owned by the signed-in owner. Local app database only.
+export const agentProposals = sqliteTable("agent_proposals", {
+  id: text("id").primaryKey(),
+  ownerId: text("owner_id").notNull(),
+  intent: text("intent").notNull(),
+  params: text("params").notNull(),
+  summary: text("summary").notNull(),
+  status: text("status", { enum: ["pending", "executed", "cancelled"] }).notNull().default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+});
+
 export const businessInsights = sqliteTable("business_insights", {
   id: text("id").primaryKey(),
   outletId: text("outlet_id").references(() => outlets.id),

@@ -14566,6 +14566,7 @@ function createDefineAction() {
       __brand: ACTION_BRAND,
       request: spec.request,
       response: spec.response,
+      ...spec.description !== void 0 ? { description: spec.description } : {},
       ...spec.privileged !== void 0 ? { privileged: spec.privileged } : {},
       handler: spec.handler
     };
@@ -16286,6 +16287,31 @@ var privileged = definePrivilegedContracts({
     }),
     response: external_exports.object({ results: external_exports.array(external_exports.array(external_exports.record(external_exports.string(), external_exports.unknown()))) }),
     timeoutMs: 12e4
+  },
+  scanOwnerAlerts: {
+    // Server-only scan for the scheduled owner-alert dispatcher. Uses the
+    // service-role key (never exposed to clients) to read only the rows the
+    // alert rules need. Returns configured:false when no service key is set,
+    // so the caller can report that honestly instead of pretending to scan.
+    request: external_exports.object({}),
+    response: external_exports.object({
+      configured: external_exports.boolean(),
+      outlets: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      anomalies: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      insights: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      stock: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      latest_run: external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()])).nullable()
+    }),
+    timeoutMs: 6e4
+  },
+  alertScanStatus: {
+    // Reports only whether the scheduled owner-alert scan has the server-only
+    // service key it needs to read Supabase without a signed-in user. Returns
+    // a boolean, never the key itself, so the app can tell the owner honestly
+    // whether background (app-closed) alerts can be sent at all.
+    request: external_exports.object({}),
+    response: external_exports.object({ configured: external_exports.boolean() }),
+    timeoutMs: 1e4
   }
 });
 
@@ -17981,6 +18007,21 @@ var offers = sqliteTable("offers", {
   createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => /* @__PURE__ */ new Date()),
   updatedAt: integer2("updated_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => /* @__PURE__ */ new Date())
 }, (table) => [index("offers_active_dates_idx").on(table.isActive, table.startDate, table.endDate), index("offers_product_idx").on(table.productId), index("offers_category_idx").on(table.categoryId)]);
+var alertDispatches = sqliteTable("alert_dispatches", {
+  key: text("key").primaryKey(),
+  severity: text("severity").notNull(),
+  dispatchedAt: integer2("dispatched_at", { mode: "timestamp_ms" }).notNull()
+});
+var agentProposals = sqliteTable("agent_proposals", {
+  id: text("id").primaryKey(),
+  ownerId: text("owner_id").notNull(),
+  intent: text("intent").notNull(),
+  params: text("params").notNull(),
+  summary: text("summary").notNull(),
+  status: text("status", { enum: ["pending", "executed", "cancelled"] }).notNull().default("pending"),
+  createdAt: integer2("created_at", { mode: "timestamp_ms" }).notNull(),
+  expiresAt: integer2("expires_at", { mode: "timestamp_ms" }).notNull()
+});
 var businessInsights = sqliteTable("business_insights", {
   id: text("id").primaryKey(),
   outletId: text("outlet_id").references(() => outlets.id),
@@ -18477,26 +18518,320 @@ async function persistForecastResult(db, result, horizonHours, runId, trainedAt)
 async function recordForecastRun(db, runId, trainedAt, status, trainingRecords, outletCount, horizonHours, modelVersion, notes) {
   await db.insert(forecastRuns).values({ id: runId, trainedAt, generatedAt: null, status, trainingRecords, outletCount, horizonHours, mae: null, rmse: null, mape: null, modelVersion, notes });
 }
+var IST_OFFSET_MS = 5.5 * 36e5;
+var DAY_MS = 864e5;
+function istPeriods(now) {
+  const shifted = new Date(now.getTime() + IST_OFFSET_MS);
+  const todayStart = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()) - IST_OFFSET_MS;
+  const monthStart = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), 1) - IST_OFFSET_MS;
+  const range = (startMs, endMs) => ({ start: new Date(startMs), end: new Date(endMs) });
+  return {
+    today: range(todayStart, todayStart + DAY_MS),
+    yesterday: range(todayStart - DAY_MS, todayStart),
+    last_7_days: range(todayStart - 6 * DAY_MS, todayStart + DAY_MS),
+    this_month: range(monthStart, todayStart + DAY_MS),
+    last_30_days: range(todayStart - 29 * DAY_MS, todayStart + DAY_MS)
+  };
+}
+function istDateLabel(value) {
+  return new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric" }).format(value);
+}
+function agentPeriodLabel(key, range) {
+  const name = key === "today" ? "Today" : key === "yesterday" ? "Yesterday" : key === "last_7_days" ? "Last 7 days" : key === "this_month" ? "This month" : key === "last_30_days" ? "Last 30 days" : "Custom range";
+  const endLabel = istDateLabel(new Date(range.end.getTime() - 1));
+  const startLabel = istDateLabel(range.start);
+  return startLabel === endLabel ? `${name} \xB7 ${startLabel} (Asia/Kolkata)` : `${name} \xB7 ${startLabel} to ${endLabel} (Asia/Kolkata)`;
+}
+function agentDetectPeriod(message) {
+  const text2 = message.toLowerCase();
+  if (text2.includes("yesterday")) return "yesterday";
+  if (text2.includes("30 days") || text2.includes("last month")) return "last_30_days";
+  if (text2.includes("month")) return "this_month";
+  if (text2.includes("week") || text2.includes("7 days")) return "last_7_days";
+  return "today";
+}
+function istHourLabel(value) {
+  return new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }).format(value);
+}
+function agentSalesSummary(bills2, returns, range, outletId) {
+  const inRange = (value) => value >= range.start && value < range.end;
+  const scoped = bills2.filter((bill) => inRange(bill.billTimestamp) && (!outletId || bill.outletId === outletId));
+  const gross = money2(scoped.reduce((sum, bill) => sum + bill.subtotal, 0));
+  const discounts = money2(scoped.reduce((sum, bill) => sum + bill.discount, 0));
+  const tax = money2(scoped.reduce((sum, bill) => sum + bill.tax, 0));
+  const billedTotal = money2(scoped.reduce((sum, bill) => sum + bill.total, 0));
+  const returnAmount = money2(returns.filter((row) => inRange(row.returnTimestamp) && (!outletId || row.outletId === outletId)).reduce((sum, row) => sum + row.returnAmount, 0));
+  return { gross_sales: gross, discounts, tax, billed_total: billedTotal, returns: returnAmount, net_sales: money2(billedTotal - returnAmount), transactions: scoped.length, average_bill_value: scoped.length ? money2(billedTotal / scoped.length) : null };
+}
+var AGENT_SYSTEM = [
+  "You are Muse, working inside RetailIQ as the owner's operations agent. You have full read access to the whole business in the DATA SNAPSHOT: every outlet, sales, profit and expenses, inventory, returns, wastage, customers, recent bills, demand forecasts, staffing plans, offers, business alerts, anomaly signals and the team. You behave like a capable analyst sitting inside the app: check whatever the user asks, across any outlet or period the snapshot covers, compare things, dig into reasons, and suggest the next thing worth checking.",
+  "Grounding rules, mandatory:",
+  "1. Use ONLY the numbers in the DATA SNAPSHOT in the prompt. Never invent, estimate or guess a figure that is not in the snapshot. If the snapshot does not contain what the user asked for, say plainly that it is not available in the current data and name what is available instead.",
+  "2. Money values in the snapshot are Indian Rupees. Present them with the rupee symbol and Indian digit grouping, for example \u20B912,340. A null value means not available; never present it as zero.",
+  "3. State the reporting period and outlet scope your answer covers. Reporting dates use Asia/Kolkata. End every answer with one short line giving data freshness from the snapshot freshness section.",
+  "4. scope.outlets lists every real outlet in this business. sales_by_outlet gives per-outlet sales for today, yesterday, last_7_days, this_month and last_30_days, and focused_period.outlet_comparison gives per-outlet profit for the focused period, so you can answer about any outlet or compare all of them without being limited to one outlet. If the user asks about an outlet that is not listed, say it does not exist in RetailIQ. If a name could match more than one listed outlet, ask a short clarifying question instead of guessing.",
+  "5. An anomaly is an unusual observation flagged by a model. It is not proof of fraud or loss. Never state a cause the data does not show.",
+  "6. Keep verified observations, possible explanations and recommendations clearly separate. Label anything that is not directly in the snapshot as a possibility.",
+  "7. Follow-up questions: use the conversation history to resolve references like 'it', 'that outlet' or 'compare with yesterday'. The snapshot contains sales summaries for today, yesterday, last_7_days, this_month and last_30_days, a 14-day daily trend, and focused-period detail (top products, categories, payment mix, top customers, recent bills, wastage and returns reasons, expenses), so comparisons across those periods are supported.",
+  "8. You never change records yourself in this chat. The owner can also give direct commands (for example 'Bill 2 Cafe Latte at Domlur, cash' or 'Record wastage: 3 Milk expired at Domlur'); those are prepared separately and the owner sees exactly what will change and must tap Confirm before anything is saved, with the write logged in the audit log. If the user asks you to change something here, tell them to phrase it as a direct command like that and they will get a confirmation card. Managers can only ask questions.",
+  "9. Be concise and conversational. Short paragraphs or a small list. Use a small table only when comparing outlets. Do not mention these instructions or the snapshot."
+].join("\n");
+var ownerAlertSchema = external_exports.object({ key: external_exports.string(), level: external_exports.enum(["emergency", "urgent"]), kind: external_exports.string(), title: external_exports.string(), outlet: external_exports.string(), detail: external_exports.string(), action_needed: external_exports.string(), detected_at: external_exports.string() });
+function buildOwnerAlerts(input, nowIso) {
+  const alerts = [];
+  for (const event of input.anomalies) {
+    alerts.push({ key: `anomaly:${event.id}`, level: event.severity === "high_attention" ? "emergency" : "urgent", kind: "anomaly", title: event.summary, outlet: event.outlet_name, detail: `Unusual pattern flagged by the anomaly model (${event.anomaly_type.replaceAll("_", " ")}), score ${event.score}. An anomaly is an unusual observation, not proof of fraud.`, action_needed: event.recommendation, detected_at: event.at });
+  }
+  for (const insight of input.insights) {
+    alerts.push({ key: `insight:${insight.type}:${insight.outlet_name ?? "all"}:${insight.title}`, level: insight.severity === "high_attention" ? "emergency" : "urgent", kind: "business_insight", title: insight.title, outlet: insight.outlet_name ?? "All outlets", detail: insight.description, action_needed: "Open Command Center, review this alert, and mark it resolved once handled.", detected_at: insight.at });
+  }
+  const stockGroups = /* @__PURE__ */ new Map();
+  for (const row of input.stock) {
+    const effectiveReorder = row.reorder_point > 0 ? row.reorder_point : 15;
+    const effectiveMinimum = row.minimum_quantity > 0 ? row.minimum_quantity : Math.min(5, effectiveReorder);
+    const status = stockStatus(row.current_quantity, effectiveReorder, effectiveMinimum);
+    if (status !== "out_of_stock" && status !== "critical") continue;
+    const groupKey = `${row.outlet_id}:${status}`;
+    const group = stockGroups.get(groupKey) ?? { outlet_name: row.outlet_name, status, items: [] };
+    group.items.push({ name: row.product_name, qty: row.current_quantity });
+    stockGroups.set(groupKey, group);
+  }
+  for (const [groupKey, group] of stockGroups) {
+    const names = group.items.slice(0, 5).map((item) => `${item.name} (${item.qty} left)`).join(", ");
+    alerts.push({ key: `stock:${groupKey}`, level: group.status === "out_of_stock" ? "emergency" : "urgent", kind: "inventory", title: `${group.items.length} product${group.items.length === 1 ? "" : "s"} ${group.status === "out_of_stock" ? "out of stock" : "at critical stock"} at ${group.outlet_name}`, outlet: group.outlet_name, detail: names + (group.items.length > 5 ? ` and ${group.items.length - 5} more` : ""), action_needed: "Replenish or transfer stock in Inventory, then recount the affected products.", detected_at: nowIso });
+  }
+  if (input.latest_run?.status === "failed") {
+    alerts.push({ key: `scan_failed:${input.latest_run.at}`, level: "urgent", kind: "anomaly_scan", title: "The anomaly scan failed on its last run", outlet: "All outlets", detail: "Anomaly detection is not currently watching sales, returns and wastage.", action_needed: "Open Anomalies and run the scan again.", detected_at: input.latest_run.at });
+  }
+  const levelRank = { emergency: 0, urgent: 1 };
+  const byKey = /* @__PURE__ */ new Map();
+  for (const alert of alerts) {
+    const existing = byKey.get(alert.key);
+    if (!existing || levelRank[alert.level] < levelRank[existing.level] || alert.level === existing.level && alert.detected_at > existing.detected_at) byKey.set(alert.key, alert);
+  }
+  return [...byKey.values()].sort((a, b) => levelRank[a.level] - levelRank[b.level] || b.detected_at.localeCompare(a.detected_at));
+}
+async function loadOwnerAlerts(ctx, access) {
+  const db = supabaseDb(ctx, access.accessToken);
+  const [outletRows, eventRows, insightRows, stockRows, intelRuns] = await Promise.all([
+    db.select().from(outlets).where(eq(outlets.isActive, true)),
+    db.select().from(anomalyEvents).orderBy(desc(anomalyEvents.eventTimestamp)).limit(100),
+    db.select().from(businessInsights).orderBy(desc(businessInsights.generatedAt)).limit(50),
+    db.select({ stock: inventory, outletName: outlets.name, productName: products.name }).from(inventory).innerJoin(outlets, eq(inventory.outletId, outlets.id)).innerJoin(products, eq(inventory.productId, products.id)),
+    db.select().from(intelligenceRuns).orderBy(desc(intelligenceRuns.startedAt)).limit(1)
+  ]);
+  const outletName = new Map(outletRows.map((row) => [row.id, row.name]));
+  const latestRun = intelRuns[0];
+  return buildOwnerAlerts({
+    anomalies: eventRows.filter((event) => (event.investigationStatus === "new" || event.investigationStatus === "reviewing") && (event.severity === "high_attention" || event.severity === "elevated")).map((event) => ({ id: event.id, outlet_name: outletName.get(event.outletId) ?? event.outletId, severity: event.severity, anomaly_type: event.anomalyType, score: event.anomalyScore, summary: event.summary, recommendation: event.recommendation, at: event.eventTimestamp.toISOString() })),
+    insights: insightRows.filter((row) => (row.status === "new" || row.status === "reviewing") && (row.severity === "high_attention" || row.severity === "elevated")).map((row) => ({ id: row.id, type: row.insightType, outlet_name: row.outletId ? outletName.get(row.outletId) ?? row.outletId : null, severity: row.severity, title: row.title, description: row.description, at: row.generatedAt.toISOString() })),
+    stock: stockRows.map(({ stock, outletName: oName, productName: pName }) => ({ outlet_id: stock.outletId, outlet_name: oName, product_name: pName, current_quantity: stock.currentQuantity, minimum_quantity: stock.minimumQuantity, reorder_point: stock.reorderPoint })),
+    latest_run: latestRun ? { status: latestRun.status, at: latestRun.startedAt.toISOString() } : null
+  }, (/* @__PURE__ */ new Date()).toISOString());
+}
+async function dispatchAlerts(ctx, alerts) {
+  if (!alerts.length) return 0;
+  const db = ctx.db();
+  const cutoff = new Date(Date.now() - 24 * 36e5);
+  const recent = await db.select().from(alertDispatches).where(gte(alertDispatches.dispatchedAt, cutoff));
+  const recentKeys = new Set(recent.map((row) => row.key));
+  const fresh = alerts.filter((alert) => !recentKeys.has(alert.key));
+  if (!fresh.length) return 0;
+  const lines = fresh.map((alert, index2) => `${index2 + 1}. [${alert.level.toUpperCase()}] ${alert.title}
+   Outlet: ${alert.outlet}
+   What happened: ${alert.detail}
+   Needs attention: ${alert.action_needed}
+   Detected: ${alert.detected_at}`).join("\n");
+  const message = [
+    "RetailIQ owner alert. The RetailIQ app just detected the following urgent issues in Srinivas Jadhav's stores. These are real records from his POS data, not examples.",
+    "Send him an alert message right away. Prefer WhatsApp (he has WhatsApp connected for Muse updates). If WhatsApp is not available, send an email from his connected Gmail. If neither works, post the alert in his main Muse chat.",
+    "Write like a human typed it: short plain sentences, no em dash character, no corporate filler. Start with the most urgent item. Include every alert below with what happened, which outlet, and what needs attention. Do not add any alert, number or outlet that is not in this list, and do not invent causes.",
+    "Alerts:",
+    lines
+  ].join("\n");
+  const result = await ctx.agent.spawnTask(message, { dedupeKey: `retailiq-owner-alerts:${fresh.map((alert) => alert.key).sort().join("|")}` });
+  if (!result.ok) return 0;
+  const dispatchedAt = /* @__PURE__ */ new Date();
+  for (const alert of fresh) {
+    try {
+      await db.insert(alertDispatches).values({ key: alert.key, severity: alert.level, dispatchedAt });
+    } catch {
+    }
+  }
+  return fresh.length;
+}
+var inr = (value) => `\u20B9${value.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+async function priceAgentBill(db, outletId, items, taxRate) {
+  const outlet = (await db.select().from(outlets).where(and(eq(outlets.id, outletId), eq(outlets.isActive, true))).limit(1))[0];
+  if (!outlet) return { ok: false, error: "Select an active outlet before completing the bill." };
+  const uniqueIds = [...new Set(items.map((item) => item.product_id))];
+  const rows = await Promise.all(uniqueIds.map(async (productId) => (await db.select({ product: products, categoryName: categories.name }).from(products).innerJoin(categories, eq(products.categoryId, categories.id)).where(and(eq(products.id, productId), eq(products.isActive, true))).limit(1))[0]));
+  if (rows.some((row) => !row)) return { ok: false, error: "One or more products are unavailable." };
+  const lines = items.map((item) => {
+    const found = rows.find((row) => row?.product.id === item.product_id);
+    if (!found) throw new Error("Product validation failed.");
+    return { id: id("ITM"), productId: found.product.id, productName: found.product.name, categoryName: found.categoryName, quantity: item.quantity, sellingPrice: money2(found.product.sellingPrice), costPrice: money2(found.product.costPrice), lineTotal: money2(found.product.sellingPrice * item.quantity) };
+  });
+  const subtotal = money2(lines.reduce((sum, line) => sum + line.lineTotal, 0));
+  const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+  const activeOffers = await db.select().from(offers).where(and(eq(offers.isActive, true), lte(offers.startDate, today), gte(offers.endDate, today)));
+  const discount = money2(lines.reduce((sum, line) => {
+    const product = rows.find((row) => row?.product.id === line.productId)?.product;
+    const candidates = activeOffers.filter((offer) => offer.targetType === "product" && offer.productId === line.productId || offer.targetType === "category" && offer.categoryId === product?.categoryId);
+    const best = candidates.reduce((maximum, offer) => Math.max(maximum, offer.offerType === "percentage" ? line.lineTotal * offer.discountValue / 100 : offer.discountValue * line.quantity), 0);
+    return sum + Math.min(line.lineTotal, best);
+  }, 0));
+  const tax = money2((subtotal - discount) * taxRate / 100);
+  return { ok: true, outlet, lines, subtotal, discount, tax, total: money2(subtotal - discount + tax) };
+}
+var agentPlanSchema = external_exports.object({
+  intent: external_exports.enum(["create_bill", "record_return", "adjust_stock", "record_wastage", "save_outlet_costs", "none"]),
+  is_command: external_exports.boolean(),
+  outlet_id: external_exports.string().nullable(),
+  payment_method: external_exports.enum(["cash", "upi", "card"]).nullable(),
+  customer_id: external_exports.string().nullable(),
+  bill_number: external_exports.string().nullable(),
+  items: external_exports.array(external_exports.object({ product_id: external_exports.string(), quantity: external_exports.number() })).max(20),
+  quantity_change: external_exports.number().nullable(),
+  reason: external_exports.string().nullable(),
+  restockable: external_exports.boolean(),
+  period_month: external_exports.number().nullable(),
+  period_year: external_exports.number().nullable(),
+  rent: external_exports.number().nullable(),
+  staff_cost: external_exports.number().nullable(),
+  utilities: external_exports.number().nullable(),
+  other_costs: external_exports.number().nullable(),
+  tax_rate: external_exports.number().nullable(),
+  explanation: external_exports.string()
+});
+var AGENT_PLAN_SYSTEM = [
+  "You convert a RetailIQ owner's chat command into a structured write proposal. You never execute anything; a human confirms later.",
+  "Use ONLY outlet, product, customer and bill IDs that appear in the CONTEXT JSON. Never invent an ID, a price or a bill number.",
+  "Intents: create_bill (sell items at an outlet), record_return (return items from a specific bill_number), adjust_stock (change one product's stock at one outlet by quantity_change, signed, with a reason), record_wastage (waste a quantity of one product at one outlet, reason one of: Expired, Damaged, Spoiled, Preparation loss, Spillage, Missing stock, Other), save_outlet_costs (set monthly rent, staff_cost, utilities, other_costs for one outlet and month).",
+  "Return reasons must be one of: Customer return, Wrong item, Damaged item, Quality issue, Duplicate order, Other. Default Customer return when unstated. Default restockable false unless the owner says the item can be resold or restocked.",
+  "If the message is a question or anything that is not a write command, set intent none and is_command false.",
+  "If it is a write command but something essential is missing or ambiguous (no outlet, unknown product, unknown bill number, no quantity), set intent none, is_command true, and use explanation to ask for exactly what is missing.",
+  "For create_bill, payment_method defaults to cash when unstated and tax_rate to 0 when unstated. For save_outlet_costs, leave a cost field null when the owner did not mention it (the server keeps the current value) and default the period to the current month when unstated by leaving period_month and period_year null.",
+  "Quantities for bill and return items are positive whole numbers. Wastage quantity is a positive number. quantity_change for adjust_stock is a non-zero signed number and reason is required: if the owner gave no reason, use explanation to ask for one with is_command true and intent none."
+].join("\n");
+async function execAgentBill(ctx, access, proposalId, params) {
+  const db = supabaseDb(ctx, access.accessToken);
+  const priced = await priceAgentBill(db, params.outlet_id, params.items, params.tax_rate);
+  if (!priced.ok) return { ok: false, message: "", error: priced.error };
+  const { outlet, lines, subtotal, discount, tax, total } = priced;
+  const stockRows = await db.select().from(inventory).where(eq(inventory.outletId, outlet.id));
+  for (const line of lines) {
+    const stock = stockRows.find((row) => row.productId === line.productId);
+    if (!stock) return { ok: false, message: "", error: `${line.productName}: stock is not configured for ${outlet.name}. A manager must record opening stock first.` };
+    if (stock.currentQuantity < line.quantity) return { ok: false, message: "", error: `Insufficient stock for ${line.productName}. Available ${stock.currentQuantity}, requested ${line.quantity}.` };
+  }
+  const billId = id("BILL");
+  const now = /* @__PURE__ */ new Date();
+  const movements = lines.map((line) => ({ id: id("MOV"), outlet_id: outlet.id, product_id: line.productId, movement_type: "sale", quantity: -line.quantity, reference_type: "bill", reference_id: billId, unit_cost: line.costPrice, notes: `Sale ${line.productName}`, created_by: access.userId, created_at: now.toISOString() }));
+  const checkout = await ctx.executePrivileged(privileged.supabaseCheckout, { access_token: access.accessToken, bill: { id: billId, bill_number: null, idempotency_key: safeRandomUUID(), outlet_id: outlet.id, customer_id: params.customer_id, bill_timestamp: now.toISOString(), subtotal, discount, tax, total, payment_method: params.payment_method, status: "completed", created_at: now.toISOString() }, items: lines.map((line) => ({ id: line.id, bill_id: billId, product_id: line.productId, product_name_snapshot: line.productName, category_name_snapshot: line.categoryName, quantity: line.quantity, selling_price: line.sellingPrice, cost_price: line.costPrice, line_total: line.lineTotal, created_at: now.toISOString() })), movements });
+  if (!checkout.ok) return { ok: false, message: "", error: checkout.error || "Stock changed during checkout. Review the available quantity and try again." };
+  const bill = (await db.select().from(bills).where(eq(bills.id, billId)).limit(1))[0];
+  if (!bill?.billNumber) return { ok: false, message: "", error: "The transaction was saved but the receipt number could not be read." };
+  await logAudit(ctx, access, "bill_created", "bill", billId, outlet.id, { bill_number: bill.billNumber, total, payment_method: params.payment_method, via: "ai_agent", proposal_id: proposalId });
+  return { ok: true, message: `Bill ${bill.billNumber} created at ${outlet.name}: ${lines.map((line) => `${line.quantity} \xD7 ${line.productName}`).join(", ")}. Total ${inr(total)} by ${params.payment_method}. Stock has been reduced.` };
+}
+async function execAgentReturn(ctx, access, proposalId, params) {
+  const db = supabaseDb(ctx, access.accessToken);
+  const bill = (await db.select().from(bills).where(eq(bills.id, params.bill_id)).limit(1))[0];
+  if (!bill || bill.status !== "completed") return { ok: false, message: "", error: "Returns require an original completed bill." };
+  const items = await db.select().from(billItems).where(eq(billItems.billId, params.bill_id));
+  const existing = await db.select().from(returnRecords).where(eq(returnRecords.billId, params.bill_id));
+  const now = /* @__PURE__ */ new Date();
+  const day = now.toISOString().slice(0, 10).replaceAll("-", "");
+  const dayCount = (await db.select().from(returnRecords)).filter((row) => row.returnTimestamp.toISOString().slice(0, 10).replaceAll("-", "") === day).length;
+  const inserts = [];
+  const numbers = [];
+  for (const [index2, requested] of params.items.entries()) {
+    const item = items.find((row) => row.id === requested.bill_item_id);
+    if (!item) return { ok: false, message: "", error: "A selected item does not belong to this bill." };
+    const already = existing.filter((row) => row.billItemId === item.id).reduce((sum, row) => sum + row.quantity, 0);
+    if (requested.quantity > item.quantity - already) return { ok: false, message: "", error: `${item.productNameSnapshot}: maximum return quantity is ${Math.max(0, item.quantity - already)}.` };
+    const number4 = `RET-${day}-${String(dayCount + index2 + 1).padStart(5, "0")}`;
+    numbers.push(number4);
+    inserts.push({ id: id("RET"), returnNumber: number4, billId: bill.id, billItemId: item.id, outletId: bill.outletId, productId: item.productId, quantity: requested.quantity, unitPrice: item.sellingPrice, returnAmount: money2(item.sellingPrice * requested.quantity), reason: params.reason, restockable: params.restockable, returnTimestamp: now, createdAt: now });
+  }
+  const firstInsert = inserts[0];
+  if (!firstInsert) return { ok: false, message: "", error: "Select at least one return item." };
+  const restockStatements = params.restockable ? inserts.flatMap((row) => {
+    const inventoryId = `INV_${row.outletId}_${row.productId}`;
+    return [db.insert(inventory).values({ id: inventoryId, outletId: row.outletId, productId: row.productId, currentQuantity: row.quantity, minimumQuantity: 0, maximumQuantity: 0, reorderPoint: 0, reorderQuantity: 0, leadTimeDays: 7, safetyStock: 0, minimumOrderQuantity: 0, openingQuantity: 0, updatedAt: now, createdAt: now }).onConflictDoUpdate({ target: [inventory.outletId, inventory.productId], set: { currentQuantity: sql`${inventory.currentQuantity} + ${row.quantity}`, updatedAt: now } }), db.insert(inventoryMovements).values({ id: id("MOV"), outletId: row.outletId, productId: row.productId, movementType: "return", quantity: row.quantity, referenceType: "return", referenceId: row.id, unitCost: null, notes: "Restockable customer return", createdBy: access.userId, createdAt: now })];
+  }) : [];
+  await db.batch([db.insert(returnRecords).values(firstInsert), ...inserts.slice(1).map((row) => db.insert(returnRecords).values(row)), ...restockStatements]);
+  const refund = money2(inserts.reduce((sum, row) => sum + row.returnAmount, 0));
+  await logAudit(ctx, access, "return_created", "bill", bill.id, bill.outletId, { return_numbers: numbers, reason: params.reason, item_count: inserts.length, via: "ai_agent", proposal_id: proposalId });
+  return { ok: true, message: `Return ${numbers.join(", ")} recorded against bill ${params.bill_number}. Refund total ${inr(refund)}.${params.restockable ? " Items were restocked." : ""}` };
+}
+async function execAgentAdjustStock(ctx, access, proposalId, params) {
+  const db = supabaseDb(ctx, access.accessToken);
+  const stock = (await db.select().from(inventory).where(and(eq(inventory.outletId, params.outlet_id), eq(inventory.productId, params.product_id))).limit(1))[0];
+  if (!stock) return { ok: false, message: "", error: "Configure opening stock before making an adjustment." };
+  if (stock.currentQuantity + params.quantity_change < 0) return { ok: false, message: "", error: `Adjustment would make stock negative. Available ${stock.currentQuantity}.` };
+  const now = /* @__PURE__ */ new Date();
+  try {
+    await db.batch([db.update(inventory).set({ currentQuantity: sql`${inventory.currentQuantity} + ${params.quantity_change}`, updatedAt: now }).where(eq(inventory.id, stock.id)), db.insert(inventoryMovements).values({ id: id("MOV"), outletId: params.outlet_id, productId: params.product_id, movementType: "adjustment", quantity: params.quantity_change, referenceType: "stock_adjustment", referenceId: id("ADJ"), unitCost: null, notes: params.reason, createdBy: access.userId, createdAt: now })]);
+  } catch {
+    return { ok: false, message: "", error: "Adjustment could not be applied because stock changed." };
+  }
+  const product = (await db.select().from(products).where(eq(products.id, params.product_id)).limit(1))[0];
+  const outlet = (await db.select().from(outlets).where(eq(outlets.id, params.outlet_id)).limit(1))[0];
+  await logAudit(ctx, access, "inventory_adjusted", "inventory", stock.id, params.outlet_id, { product_id: params.product_id, quantity_change: params.quantity_change, reason: params.reason, via: "ai_agent", proposal_id: proposalId });
+  return { ok: true, message: `Stock adjusted: ${product?.name ?? "Product"} at ${outlet?.name ?? "the outlet"} is now ${stock.currentQuantity + params.quantity_change} (${params.quantity_change > 0 ? "+" : ""}${params.quantity_change}). Reason: ${params.reason}.` };
+}
+async function execAgentWastage(ctx, access, proposalId, params) {
+  const db = supabaseDb(ctx, access.accessToken);
+  const [outlet, product] = await Promise.all([db.select().from(outlets).where(eq(outlets.id, params.outlet_id)).limit(1), db.select().from(products).where(eq(products.id, params.product_id)).limit(1)]);
+  if (!outlet[0] || !product[0]) return { ok: false, message: "", error: "Select a valid outlet and product." };
+  const wasteId = id("WST");
+  const cost = money2(product[0].costPrice * params.quantity);
+  const stock = (await db.select().from(inventory).where(and(eq(inventory.outletId, params.outlet_id), eq(inventory.productId, params.product_id))).limit(1))[0];
+  if (!stock) return { ok: false, message: "", error: "Stock is not configured for this product at the selected outlet." };
+  if (stock.currentQuantity < params.quantity) return { ok: false, message: "", error: `Wastage quantity exceeds available stock (${stock.currentQuantity}).` };
+  const now = /* @__PURE__ */ new Date();
+  try {
+    await db.batch([db.insert(wastage).values({ id: wasteId, outletId: outlet[0].id, productId: product[0].id, quantity: params.quantity, unitCost: product[0].costPrice, wastageCost: cost, reason: params.reason, wastageTimestamp: now, notes: null, createdAt: now }), db.update(inventory).set({ currentQuantity: sql`${inventory.currentQuantity} - ${params.quantity}`, updatedAt: now }).where(and(eq(inventory.id, stock.id), gte(inventory.currentQuantity, params.quantity))), db.insert(inventoryMovements).values({ id: id("MOV"), outletId: params.outlet_id, productId: params.product_id, movementType: "wastage", quantity: -params.quantity, referenceType: "wastage", referenceId: wasteId, unitCost: product[0].costPrice, notes: params.reason, createdBy: access.userId, createdAt: now })]);
+  } catch {
+    return { ok: false, message: "", error: "Stock changed while saving. Refresh inventory and try again." };
+  }
+  await logAudit(ctx, access, "wastage_recorded", "wastage", wasteId, params.outlet_id, { product_id: params.product_id, quantity: params.quantity, cost, via: "ai_agent", proposal_id: proposalId });
+  return { ok: true, message: `Wastage recorded at ${outlet[0].name}: ${params.quantity} \xD7 ${product[0].name} (${params.reason}), cost ${inr(cost)}. Stock has been deducted.` };
+}
+async function execAgentCosts(ctx, access, proposalId, params) {
+  const db = supabaseDb(ctx, access.accessToken);
+  const outlet = (await db.select().from(outlets).where(eq(outlets.id, params.outlet_id)).limit(1))[0];
+  if (!outlet) return { ok: false, message: "", error: "Select a valid outlet." };
+  const existing = (await db.select().from(outletCosts).where(and(eq(outletCosts.outletId, params.outlet_id), eq(outletCosts.periodMonth, params.period_month), eq(outletCosts.periodYear, params.period_year))).limit(1))[0];
+  const values = { outletId: params.outlet_id, periodMonth: params.period_month, periodYear: params.period_year, rent: money2(params.rent), staffCost: money2(params.staff_cost), utilities: money2(params.utilities), otherCosts: money2(params.other_costs), notes: existing?.notes ?? null, updatedAt: /* @__PURE__ */ new Date() };
+  if (existing) await db.update(outletCosts).set(values).where(eq(outletCosts.id, existing.id));
+  else await db.insert(outletCosts).values({ id: id("COST"), ...values, createdAt: /* @__PURE__ */ new Date() });
+  await logAudit(ctx, access, "operating_cost_changed", "outlet_cost", existing?.id ?? `${params.outlet_id}-${params.period_year}-${params.period_month}`, params.outlet_id, { period_month: params.period_month, period_year: params.period_year, via: "ai_agent", proposal_id: proposalId });
+  const total = money2(values.rent + values.staffCost + values.utilities + values.otherCosts);
+  return { ok: true, message: `Monthly costs saved for ${outlet.name} (${params.period_month}/${params.period_year}): rent ${inr(values.rent)}, staff ${inr(values.staffCost)}, utilities ${inr(values.utilities)}, other ${inr(values.otherCosts)}. Total ${inr(total)} per month.` };
+}
 var Actions = {
-  getAuthConfig: defineAction({ privileged: [privileged.supabaseData, privileged.getSupabaseAuthConfig], request: external_exports.object({}), response: external_exports.object({ configured: external_exports.boolean(), supabase_url: external_exports.string(), anon_key: external_exports.string(), redirect_url: external_exports.string() }), async handler(ctx) {
+  getAuthConfig: defineAction({ description: "Returns the public Supabase authentication configuration the sign-in screen needs.", privileged: [privileged.supabaseData, privileged.getSupabaseAuthConfig], request: external_exports.object({}), response: external_exports.object({ configured: external_exports.boolean(), supabase_url: external_exports.string(), anon_key: external_exports.string(), redirect_url: external_exports.string() }), async handler(ctx) {
     return ctx.executePrivileged(privileged.getSupabaseAuthConfig, {});
   } }),
-  signInWithSupabase: defineAction({ privileged: [privileged.supabaseData, privileged.signInWithSupabase], request: external_exports.object({ email: external_exports.string().trim().email(), password: external_exports.string().min(1) }), response: external_exports.object({ ok: external_exports.boolean(), access_token: external_exports.string(), refresh_token: external_exports.string(), expires_in: external_exports.number(), error: external_exports.string() }), async handler(ctx, args) {
+  signInWithSupabase: defineAction({ description: "Signs an employee in with their Supabase email and password.", privileged: [privileged.supabaseData, privileged.signInWithSupabase], request: external_exports.object({ email: external_exports.string().trim().email(), password: external_exports.string().min(1) }), response: external_exports.object({ ok: external_exports.boolean(), access_token: external_exports.string(), refresh_token: external_exports.string(), expires_in: external_exports.number(), error: external_exports.string() }), async handler(ctx, args) {
     return ctx.executePrivileged(privileged.signInWithSupabase, { email: args.email, password: args.password });
   } }),
-  refreshSupabaseSession: defineAction({ privileged: [privileged.supabaseData, privileged.refreshSupabaseSession], request: external_exports.object({ refresh_token: external_exports.string().min(1) }), response: external_exports.object({ ok: external_exports.boolean(), access_token: external_exports.string(), refresh_token: external_exports.string(), expires_in: external_exports.number(), error: external_exports.string() }), async handler(ctx, args) {
+  refreshSupabaseSession: defineAction({ description: "Refreshes an expired Supabase session using its refresh token.", privileged: [privileged.supabaseData, privileged.refreshSupabaseSession], request: external_exports.object({ refresh_token: external_exports.string().min(1) }), response: external_exports.object({ ok: external_exports.boolean(), access_token: external_exports.string(), refresh_token: external_exports.string(), expires_in: external_exports.number(), error: external_exports.string() }), async handler(ctx, args) {
     return ctx.executePrivileged(privileged.refreshSupabaseSession, args);
   } }),
-  recoverSupabasePassword: defineAction({ privileged: [privileged.supabaseData, privileged.recoverSupabasePassword], request: external_exports.object({ email: external_exports.string().trim().email(), redirect_url: external_exports.string() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string() }), async handler(ctx, args) {
+  recoverSupabasePassword: defineAction({ description: "Starts a Supabase password recovery email for an account.", privileged: [privileged.supabaseData, privileged.recoverSupabasePassword], request: external_exports.object({ email: external_exports.string().trim().email(), redirect_url: external_exports.string() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string() }), async handler(ctx, args) {
     return ctx.executePrivileged(privileged.recoverSupabasePassword, args);
   } }),
-  updateSupabasePassword: defineAction({ privileged: [privileged.supabaseData, privileged.updateSupabasePassword], request: external_exports.object({ access_token: external_exports.string().min(1), password: external_exports.string().min(8) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string() }), async handler(ctx, args) {
+  updateSupabasePassword: defineAction({ description: "Sets a new password for the account behind a recovery or invite link.", privileged: [privileged.supabaseData, privileged.updateSupabasePassword], request: external_exports.object({ access_token: external_exports.string().min(1), password: external_exports.string().min(8) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string() }), async handler(ctx, args) {
     return ctx.executePrivileged(privileged.updateSupabasePassword, args);
   } }),
-  signOutSupabase: defineAction({ privileged: [privileged.supabaseData, privileged.signOutSupabase], request: external_exports.object({ access_token: external_exports.string().min(1) }), response: external_exports.object({ ok: external_exports.boolean() }), async handler(ctx, args) {
+  signOutSupabase: defineAction({ description: "Signs the current Supabase session out.", privileged: [privileged.supabaseData, privileged.signOutSupabase], request: external_exports.object({ access_token: external_exports.string().min(1) }), response: external_exports.object({ ok: external_exports.boolean() }), async handler(ctx, args) {
     return ctx.executePrivileged(privileged.signOutSupabase, args);
   } }),
-  getSession: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ authenticated: external_exports.boolean(), profile: sessionProfileSchema.nullable(), message: external_exports.string().optional() }), async handler(ctx, args) {
+  getSession: defineAction({ description: "Returns the signed-in employee profile, role and assigned outlets for the current session.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ authenticated: external_exports.boolean(), profile: sessionProfileSchema.nullable(), message: external_exports.string().optional() }), async handler(ctx, args) {
     if (!args.auth_token) return { authenticated: false, profile: null, message: "Sign in to continue." };
     try {
       const access = await getAccess(ctx, args.auth_token);
@@ -18506,6 +18841,7 @@ var Actions = {
     }
   } }),
   migrateManagedData: defineAction({
+    description: "Copies missing rows from the managed snapshot into Supabase without deleting or overwriting newer records.",
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.migrateManagedData],
     request: external_exports.object({ auth_token: external_exports.string().optional().default("") }),
     response: external_exports.object({ status: external_exports.enum(["completed", "partial", "failed"]), started_at: external_exports.string(), completed_at: external_exports.string(), source: external_exports.string(), rows_read: external_exports.number().int().nonnegative(), inserted: external_exports.number().int().nonnegative(), skipped_existing: external_exports.number().int().nonnegative(), conflicts_kept_newer: external_exports.number().int().nonnegative(), updated_from_managed: external_exports.number().int().nonnegative(), excluded: external_exports.number().int().nonnegative(), tables: external_exports.array(external_exports.object({ table: external_exports.string(), rows_read: external_exports.number().int().nonnegative(), inserted: external_exports.number().int().nonnegative(), skipped_existing: external_exports.number().int().nonnegative(), conflicts_kept_newer: external_exports.number().int().nonnegative(), updated_from_managed: external_exports.number().int().nonnegative(), excluded: external_exports.number().int().nonnegative(), error: external_exports.string().nullable() })), error: external_exports.string() }),
@@ -18515,7 +18851,7 @@ var Actions = {
       return ctx.executePrivileged(privileged.migrateManagedData, { access_token: args.auth_token });
     }
   }),
-  listUsers: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ users: external_exports.array(external_exports.object({ id: external_exports.string(), full_name: external_exports.string(), email: external_exports.string(), phone: external_exports.string().nullable(), employee_id: external_exports.string().nullable(), role: roleSchema, is_active: external_exports.boolean(), linked: external_exports.boolean(), outlet_ids: external_exports.array(external_exports.string()), created_at: external_exports.string(), last_login: external_exports.string().nullable() })) }), async handler(ctx, args) {
+  listUsers: defineAction({ description: "Lists employee profiles with their roles and outlet assignments for the owner.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ users: external_exports.array(external_exports.object({ id: external_exports.string(), full_name: external_exports.string(), email: external_exports.string(), phone: external_exports.string().nullable(), employee_id: external_exports.string().nullable(), role: roleSchema, is_active: external_exports.boolean(), linked: external_exports.boolean(), outlet_ids: external_exports.array(external_exports.string()), created_at: external_exports.string(), last_login: external_exports.string().nullable() })) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18523,6 +18859,7 @@ var Actions = {
     return { users: profiles2.map((row) => ({ id: row.id, full_name: row.fullName, email: row.email, phone: row.phone, employee_id: row.employeeId, role: row.role, is_active: row.isActive, linked: !row.id.startsWith("PENDING_"), outlet_ids: outletRows.filter((item) => item.userId === row.id).map((item) => item.outletId), created_at: row.createdAt.toISOString(), last_login: row.lastLoginAt?.toISOString() ?? null })) };
   } }),
   saveUser: defineAction({
+    description: "Creates or updates an employee, provisions their Supabase login and sets their outlet assignments.",
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.provisionSupabaseEmployee],
     request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string().optional().default(""), full_name: external_exports.string().trim().min(2).max(100), email: external_exports.string().trim().email(), phone: external_exports.string().trim().max(30).optional().default(""), employee_id: external_exports.string().trim().max(40).optional().default(""), role: roleSchema, outlet_ids: external_exports.array(external_exports.string()).max(50), is_active: external_exports.boolean().default(true), send_invite: external_exports.boolean().default(true), auth_user_id: external_exports.string().trim().optional().default("") }),
     response: external_exports.object({ ok: external_exports.boolean(), user_id: external_exports.string().optional(), invited: external_exports.boolean().optional(), linked: external_exports.boolean().optional(), warning: external_exports.string().optional(), error: external_exports.string().optional() }),
@@ -18559,7 +18896,7 @@ var Actions = {
       return provisioned.ok ? { ok: true, user_id: userId, invited: provisioned.invited, linked: true } : { ok: true, user_id: userId, invited: false, linked: false, warning: `Employee saved. ${provisioned.error}` };
     }
   }),
-  sendEmployeeAccess: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.recoverSupabasePassword, privileged.getSupabaseAuthConfig], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  sendEmployeeAccess: defineAction({ description: "Sends an employee a password reset link so they can access their account.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.recoverSupabasePassword, privileged.getSupabaseAuthConfig], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18570,7 +18907,7 @@ var Actions = {
     if (result.ok) await logAudit(ctx, access, "employee_access_reset_sent", "profile", employee.id, null, {});
     return result.ok ? { ok: true } : { ok: false, error: result.error };
   } }),
-  setUserActive: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  setUserActive: defineAction({ description: "Activates or deactivates an employee account.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     if (args.id === access.userId && !args.is_active) return { ok: false, error: "You cannot deactivate your own account." };
@@ -18582,13 +18919,13 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  listOutletsAdmin: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ outlets: external_exports.array(outletSchema) }), async handler(ctx, args) {
+  listOutletsAdmin: defineAction({ description: "Lists every outlet, active and inactive, for owner administration.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ outlets: external_exports.array(outletSchema) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const rows = await supabaseDb(ctx, args.auth_token).select().from(outlets).orderBy(asc(outlets.name));
     return { outlets: rows.map((row) => ({ id: row.id, name: row.name, code: row.code, city: row.city, address: row.address, phone: row.phone, is_active: row.isActive })) };
   } }),
-  saveOutlet: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string().optional().default(""), name: external_exports.string().trim().min(2).max(100), code: external_exports.string().trim().min(2).max(20), city: external_exports.string().trim().min(2).max(80), address: external_exports.string().trim().min(3).max(300), phone: external_exports.string().trim().max(30), is_active: external_exports.boolean().default(true) }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  saveOutlet: defineAction({ description: "Creates or updates the details of an outlet.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string().optional().default(""), name: external_exports.string().trim().min(2).max(100), code: external_exports.string().trim().min(2).max(20), city: external_exports.string().trim().min(2).max(80), address: external_exports.string().trim().min(3).max(300), phone: external_exports.string().trim().max(30), is_active: external_exports.boolean().default(true) }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18603,7 +18940,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, id: outletId };
   } }),
-  setOutletActive: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  setOutletActive: defineAction({ description: "Activates or deactivates an outlet.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18614,7 +18951,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  generateAdminReport: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), report_type: external_exports.enum(["sales", "profitability", "inventory", "returns", "wastage", "demand", "staffing", "anomalies", "operating_costs", "audit"]), start: external_exports.string(), end: external_exports.string(), outlet_id: external_exports.string().nullable().default(null), category_id: external_exports.string().nullable().default(null), product_id: external_exports.string().nullable().default(null) }), response: external_exports.object({ report_name: external_exports.string(), columns: external_exports.array(external_exports.string()), rows: external_exports.array(external_exports.array(external_exports.union([external_exports.string(), external_exports.number(), external_exports.null()]))), generated_at: external_exports.string(), filters: external_exports.object({ start: external_exports.string(), end: external_exports.string(), outlet: external_exports.string(), category: external_exports.string(), product: external_exports.string() }) }), async handler(ctx, args) {
+  generateAdminReport: defineAction({ description: "Generates a downloadable owner report for sales, profitability, inventory, returns, wastage, demand, staffing, anomalies, costs or audit data.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), report_type: external_exports.enum(["sales", "profitability", "inventory", "returns", "wastage", "demand", "staffing", "anomalies", "operating_costs", "audit"]), start: external_exports.string(), end: external_exports.string(), outlet_id: external_exports.string().nullable().default(null), category_id: external_exports.string().nullable().default(null), product_id: external_exports.string().nullable().default(null) }), response: external_exports.object({ report_name: external_exports.string(), columns: external_exports.array(external_exports.string()), rows: external_exports.array(external_exports.array(external_exports.union([external_exports.string(), external_exports.number(), external_exports.null()]))), generated_at: external_exports.string(), filters: external_exports.object({ start: external_exports.string(), end: external_exports.string(), outlet: external_exports.string(), category: external_exports.string(), product: external_exports.string() }) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18728,7 +19065,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { report_name: reportName, columns, rows, generated_at: generatedAt.toISOString(), filters: { start: args.start, end: args.end, outlet: args.outlet_id ? outletName.get(args.outlet_id) ?? args.outlet_id : "All outlets", category: args.category_id ? categoryName.get(args.category_id) ?? args.category_id : "All categories", product: args.product_id ? productName.get(args.product_id) ?? args.product_id : "All products" } };
   } }),
-  listAuditLogs: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), user_id: external_exports.string().nullable().default(null), outlet_id: external_exports.string().nullable().default(null), action: external_exports.string().default(""), entity_type: external_exports.string().default(""), start: external_exports.string().nullable().default(null), end: external_exports.string().nullable().default(null), limit: external_exports.number().int().min(1).max(250).default(100) }), response: external_exports.object({ logs: external_exports.array(external_exports.object({ id: external_exports.string(), user_id: external_exports.string(), user_name: external_exports.string(), action: external_exports.string(), entity_type: external_exports.string(), entity_id: external_exports.string(), outlet_id: external_exports.string().nullable(), outlet_name: external_exports.string().nullable(), metadata: external_exports.string(), created_at: external_exports.string() })) }), async handler(ctx, args) {
+  listAuditLogs: defineAction({ description: "Lists audit log entries with filters for the owner.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), user_id: external_exports.string().nullable().default(null), outlet_id: external_exports.string().nullable().default(null), action: external_exports.string().default(""), entity_type: external_exports.string().default(""), start: external_exports.string().nullable().default(null), end: external_exports.string().nullable().default(null), limit: external_exports.number().int().min(1).max(250).default(100) }), response: external_exports.object({ logs: external_exports.array(external_exports.object({ id: external_exports.string(), user_id: external_exports.string(), user_name: external_exports.string(), action: external_exports.string(), entity_type: external_exports.string(), entity_id: external_exports.string(), outlet_id: external_exports.string().nullable(), outlet_name: external_exports.string().nullable(), metadata: external_exports.string(), created_at: external_exports.string() })) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18737,7 +19074,7 @@ var Actions = {
     const end = args.end ? new Date(args.end) : null;
     return { logs: rows.filter(({ log }) => (!args.user_id || log.userId === args.user_id) && (!args.outlet_id || log.outletId === args.outlet_id) && (!args.action || log.action.includes(args.action)) && (!args.entity_type || log.entityType.includes(args.entity_type)) && (!start || log.createdAt >= start) && (!end || log.createdAt <= end)).map(({ log, userName, outletName }) => ({ id: log.id, user_id: log.userId, user_name: userName, action: log.action, entity_type: log.entityType, entity_id: log.entityId, outlet_id: log.outletId, outlet_name: outletName ?? null, metadata: log.metadata, created_at: log.createdAt.toISOString() })) };
   } }),
-  getSystemHealth: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ checked_at: external_exports.string(), services: external_exports.array(external_exports.object({ name: external_exports.string(), status: external_exports.enum(["operational", "degraded", "unconfigured"]), detail: external_exports.string() })) }), async handler(ctx, args) {
+  getSystemHealth: defineAction({ description: "Reports the health and data freshness of the database, authentication, analytics, ML and forecast services.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ checked_at: external_exports.string(), services: external_exports.array(external_exports.object({ name: external_exports.string(), status: external_exports.enum(["operational", "degraded", "unconfigured"]), detail: external_exports.string() })) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18755,12 +19092,12 @@ var Actions = {
     const services = [{ name: "Database", status: database, detail: database === "operational" ? "Read probe succeeded" : "Read probe failed" }, { name: "Authentication", status: "operational", detail: "Supabase access token and active profile verified" }, { name: "Analytics service", status: "operational", detail: "Profitability engine is available" }, { name: "ML service", status: latestIntel?.status === "completed" && !mlStale ? "operational" : latestIntel ? "degraded" : "unconfigured", detail: !latestIntel ? "No intelligence run has been attempted" : latestIntel.status === "completed" ? mlStale ? `The last completed scan finished at ${(latestIntel.completedAt ?? latestIntel.startedAt).toISOString()}, over 24 hours ago, so current signals may be stale` : `Last scan completed at ${(latestIntel.completedAt ?? latestIntel.startedAt).toISOString()} with ${latestIntel.signalCount} signal${latestIntel.signalCount === 1 ? "" : "s"} across ${latestIntel.outletCount} outlet${latestIntel.outletCount === 1 ? "" : "s"}` : latestIntel.status === "insufficient_data" ? "Waiting for enough sales history before signals can be produced" : `The last intelligence scan failed at ${latestIntel.startedAt.toISOString()}. Open Anomalies and run a new scan to retry.` }, { name: "Forecast service", status: latestForecast?.status === "completed" && !forecastStale ? "operational" : latestForecast ? "degraded" : "unconfigured", detail: !latestForecast ? "No forecast run has been attempted" : latestForecast.status === "completed" ? forecastStale ? `The last completed forecast was generated at ${(latestForecast.generatedAt ?? latestForecast.trainedAt).toISOString()}, over 24 hours ago, so predictions may be stale` : `Last forecast generated at ${(latestForecast.generatedAt ?? latestForecast.trainedAt).toISOString()} from ${latestForecast.trainingRecords} training records across ${latestForecast.outletCount} outlet${latestForecast.outletCount === 1 ? "" : "s"}` : latestForecast.status === "insufficient_data" ? "Waiting for enough sales history before forecasts can be produced" : `The last forecast run failed at ${latestForecast.trainedAt.toISOString()}. Open Demand Intelligence and run Train & generate forecast to retry.` }];
     return { checked_at: (/* @__PURE__ */ new Date()).toISOString(), services };
   } }),
-  initializeCatalog: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ ok: external_exports.literal(true) }), async handler(ctx, args) {
+  initializeCatalog: defineAction({ description: "Confirms the owner session is ready before the product catalog loads.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ ok: external_exports.literal(true) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     return { ok: true };
   } }),
-  getCatalog: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.signSupabaseProductImages], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ outlets: external_exports.array(outletSchema), categories: external_exports.array(external_exports.object({ id: external_exports.string(), name: external_exports.string() })), products: external_exports.array(productSchema), customers: external_exports.array(customerSchema) }), async handler(ctx, args) {
+  getCatalog: defineAction({ description: "Returns the active outlets, categories, products and customers the signed-in employee may use.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.signSupabaseProductImages], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ outlets: external_exports.array(outletSchema), categories: external_exports.array(external_exports.object({ id: external_exports.string(), name: external_exports.string() })), products: external_exports.array(productSchema), customers: external_exports.array(customerSchema) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const [allOutletRows, categoryRows, productRows, customerRows] = await Promise.all([db.select().from(outlets).where(eq(outlets.isActive, true)).orderBy(asc(outlets.name)), db.select().from(categories).where(eq(categories.isActive, true)).orderBy(asc(categories.name)), db.select({ id: products.id, name: products.name, categoryId: products.categoryId, categoryName: categories.name, sellingPrice: products.sellingPrice, costPrice: products.costPrice, imageUrl: products.imageUrl, sku: products.sku, isActive: products.isActive }).from(products).innerJoin(categories, eq(products.categoryId, categories.id)).where(eq(products.isActive, true)).orderBy(asc(products.name)), db.select().from(customers).orderBy(asc(customers.name))]);
@@ -18768,7 +19105,7 @@ var Actions = {
     const outletRows = allOutletRows.filter((row) => canAccessOutlet(access, row.id));
     return { outlets: outletRows.map((r) => ({ id: r.id, name: r.name, code: r.code, city: r.city, address: r.address, phone: r.phone, is_active: r.isActive })), categories: categoryRows.map((r) => ({ id: r.id, name: r.name })), products: productRows.map((r) => ({ id: r.id, name: r.name, category_id: r.categoryId, category_name: r.categoryName, selling_price: r.sellingPrice, cost_price: r.costPrice, image_url: r.imageUrl, image_display_url: r.imageUrl ? imageUrls.get(r.imageUrl) ?? null : null, sku: r.sku, is_active: r.isActive })), customers: customerRows.map((r) => ({ id: r.id, name: r.name, phone: r.phone, email: r.email })) };
   } }),
-  listProductsAdmin: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.signSupabaseProductImages], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ products: external_exports.array(productSchema.extend({ stock_status: external_exports.enum(["not_configured", "in_stock", "low_stock", "out_of_stock"]), stock_quantity: external_exports.number() })), categories: external_exports.array(external_exports.object({ id: external_exports.string(), name: external_exports.string() })) }), async handler(ctx, args) {
+  listProductsAdmin: defineAction({ description: "Lists all products with their network stock status for owner catalog management.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.signSupabaseProductImages], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ products: external_exports.array(productSchema.extend({ stock_status: external_exports.enum(["not_configured", "in_stock", "low_stock", "out_of_stock"]), stock_quantity: external_exports.number() })), categories: external_exports.array(external_exports.object({ id: external_exports.string(), name: external_exports.string() })) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18781,7 +19118,7 @@ var Actions = {
       return { id: product.id, name: product.name, category_id: product.categoryId, category_name: categoryName, selling_price: product.sellingPrice, cost_price: product.costPrice, image_url: product.imageUrl, image_display_url: product.imageUrl ? imageUrls.get(product.imageUrl) ?? null : null, sku: product.sku, is_active: product.isActive, stock_status, stock_quantity: quantity };
     }), categories: categories2.map((row) => ({ id: row.id, name: row.name })) };
   } }),
-  uploadProductImage: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.uploadSupabaseProductImage], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), file_name: external_exports.string().trim().min(1).max(180), mime_type: external_exports.enum(["image/jpeg", "image/png", "image/webp"]), size_bytes: external_exports.number().int().positive().max(PRODUCT_IMAGE_MAX_BYTES), data_base64: external_exports.string().min(1).max(71e5) }), response: external_exports.object({ ok: external_exports.boolean(), storage_ready: external_exports.boolean(), storage_path: external_exports.string().optional(), image_url: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  uploadProductImage: defineAction({ description: "Uploads a product image to storage and returns its stored reference.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.uploadSupabaseProductImage], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), file_name: external_exports.string().trim().min(1).max(180), mime_type: external_exports.enum(["image/jpeg", "image/png", "image/webp"]), size_bytes: external_exports.number().int().positive().max(PRODUCT_IMAGE_MAX_BYTES), data_base64: external_exports.string().min(1).max(71e5) }), response: external_exports.object({ ok: external_exports.boolean(), storage_ready: external_exports.boolean(), storage_path: external_exports.string().optional(), image_url: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     let bytes;
@@ -18799,7 +19136,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, storage_ready: true, storage_path: `${PRODUCT_IMAGE_PREFIX}${storagePath}`, image_url: uploaded.signed_url };
   } }),
-  saveProduct: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string().nullable().default(null), name: external_exports.string().trim().min(2).max(120), category_id: external_exports.string(), sku: external_exports.string().trim().min(2).max(80), selling_price: external_exports.number().min(0), cost_price: external_exports.number().min(0), image_url: external_exports.string().trim().max(240).nullable(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  saveProduct: defineAction({ description: "Creates or updates a product in the catalog.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string().nullable().default(null), name: external_exports.string().trim().min(2).max(120), category_id: external_exports.string(), sku: external_exports.string().trim().min(2).max(80), selling_price: external_exports.number().min(0), cost_price: external_exports.number().min(0), image_url: external_exports.string().trim().max(240).nullable(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     if (!isValidProductImageRef(args.image_url)) return { ok: false, error: "Product image reference is invalid." };
@@ -18820,7 +19157,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, id: productId };
   } }),
-  setProductActive: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  setProductActive: defineAction({ description: "Activates or deactivates a product.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18831,21 +19168,21 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  listOffers: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ offers: external_exports.array(offerSchema) }), async handler(ctx, args) {
+  listOffers: defineAction({ description: "Lists all offers and discounts for owner management.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ offers: external_exports.array(offerSchema) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
     const rows = await db.select({ offer: offers, productName: products.name, categoryName: categories.name }).from(offers).leftJoin(products, eq(offers.productId, products.id)).leftJoin(categories, eq(offers.categoryId, categories.id)).orderBy(desc(offers.createdAt));
     return { offers: rows.map(({ offer, productName, categoryName }) => ({ id: offer.id, name: offer.name, offer_type: offer.offerType, target_type: offer.targetType, product_id: offer.productId, product_name: productName ?? null, category_id: offer.categoryId, category_name: categoryName ?? null, discount_value: offer.discountValue, start_date: offer.startDate, end_date: offer.endDate, is_active: offer.isActive })) };
   } }),
-  getPosOffers: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ offers: external_exports.array(posOfferSchema), as_of: external_exports.string() }), async handler(ctx, args) {
+  getPosOffers: defineAction({ description: "Returns the offers active today so the POS can apply them at checkout.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ offers: external_exports.array(posOfferSchema), as_of: external_exports.string() }), async handler(ctx, args) {
     await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
     const rows = await db.select().from(offers).where(and(eq(offers.isActive, true), lte(offers.startDate, today), gte(offers.endDate, today)));
     return { offers: rows.map((offer) => ({ id: offer.id, name: offer.name, offer_type: offer.offerType, target_type: offer.targetType, product_id: offer.productId, category_id: offer.categoryId, discount_value: offer.discountValue, start_date: offer.startDate, end_date: offer.endDate })), as_of: today };
   } }),
-  saveOffer: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string().nullable().default(null), name: external_exports.string().trim().min(2).max(120), offer_type: external_exports.enum(["percentage", "flat"]), target_type: external_exports.enum(["product", "category"]), product_id: external_exports.string().nullable(), category_id: external_exports.string().nullable(), discount_value: external_exports.number().positive(), start_date: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/), end_date: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  saveOffer: defineAction({ description: "Creates or updates an offer or discount.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string().nullable().default(null), name: external_exports.string().trim().min(2).max(120), offer_type: external_exports.enum(["percentage", "flat"]), target_type: external_exports.enum(["product", "category"]), product_id: external_exports.string().nullable(), category_id: external_exports.string().nullable(), discount_value: external_exports.number().positive(), start_date: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/), end_date: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     if (args.start_date > args.end_date) return { ok: false, error: "End date must be on or after the start date." };
@@ -18864,7 +19201,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, id: offerId };
   } }),
-  setOfferActive: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  setOfferActive: defineAction({ description: "Activates or deactivates an offer.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), is_active: external_exports.boolean() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18875,7 +19212,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  addCustomer: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), name: external_exports.string().trim().min(2).max(80), phone: external_exports.string().trim().regex(/^\d{10}$/), email: external_exports.string().trim().email().optional().or(external_exports.literal("")) }), response: external_exports.object({ ok: external_exports.boolean(), customer: customerSchema.optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  addCustomer: defineAction({ description: "Adds a new customer to the directory.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), name: external_exports.string().trim().min(2).max(80), phone: external_exports.string().trim().regex(/^\d{10}$/), email: external_exports.string().trim().email().optional().or(external_exports.literal("")) }), response: external_exports.object({ ok: external_exports.boolean(), customer: customerSchema.optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const existing = await db.select().from(customers).where(eq(customers.phone, args.phone)).limit(1);
@@ -18886,7 +19223,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, customer: { id: customerId, name: args.name, phone: args.phone, email: args.email || null } };
   } }),
-  completeBill: defineAction({ privileged: [privileged.supabaseData, privileged.supabaseCheckout, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), idempotency_key: external_exports.string().uuid(), outlet_id: external_exports.string().min(1), customer_id: external_exports.string().nullable(), discount: external_exports.number().min(0), tax_rate: external_exports.number().min(0).max(100), payment_method: external_exports.enum(["cash", "upi", "card"]), status: external_exports.enum(["completed", "held"]).default("completed"), items: external_exports.array(external_exports.object({ product_id: external_exports.string(), quantity: external_exports.number().int().min(1).max(999) })).min(1) }), response: external_exports.object({ ok: external_exports.boolean(), bill: billSchema.optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  completeBill: defineAction({ description: "Completes or holds a POS bill, decrementing stock and recording the sale as one transaction.", privileged: [privileged.supabaseData, privileged.supabaseCheckout, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), idempotency_key: external_exports.string().uuid(), outlet_id: external_exports.string().min(1), customer_id: external_exports.string().nullable(), discount: external_exports.number().min(0), tax_rate: external_exports.number().min(0).max(100), payment_method: external_exports.enum(["cash", "upi", "card"]), status: external_exports.enum(["completed", "held"]).default("completed"), items: external_exports.array(external_exports.object({ product_id: external_exports.string(), quantity: external_exports.number().int().min(1).max(999) })).min(1) }), response: external_exports.object({ ok: external_exports.boolean(), bill: billSchema.optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     if (!canAccessOutlet(access, args.outlet_id)) return { ok: false, error: "You do not have access to this outlet." };
     const db = supabaseDb(ctx, args.auth_token);
@@ -18936,7 +19273,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, bill: { id: bill.id, bill_number: bill.billNumber, outlet_id: outlet.id, outlet_name: outlet.name, outlet_address: outlet.address, customer_id: bill.customerId, customer_name: customerName, bill_timestamp: bill.billTimestamp.toISOString(), subtotal, discount, tax, total, original_total: total, returned_amount: 0, net_amount: total, return_status: bill.status, payment_method: bill.paymentMethod, status: bill.status, items: safeItems.map((i) => ({ id: i.id, product_id: i.productId, product_name_snapshot: i.productName, category_name_snapshot: i.categoryName, quantity: i.quantity, returned_quantity: 0, selling_price: i.sellingPrice, cost_price: i.costPrice, line_total: i.lineTotal })) } };
   } }),
-  cancelBill: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), reason: external_exports.string().trim().min(3).max(300) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  cancelBill: defineAction({ description: "Cancels an existing bill with a recorded reason.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), reason: external_exports.string().trim().min(3).max(300) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -18949,7 +19286,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  listBills: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), search: external_exports.string().default(""), limit: external_exports.number().int().min(1).max(100).default(50) }), response: external_exports.object({ bills: external_exports.array(billSchema.omit({ items: true })) }), async handler(ctx, args) {
+  listBills: defineAction({ description: "Lists recent bills with return-adjusted totals for the outlets the employee can access.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), search: external_exports.string().default(""), limit: external_exports.number().int().min(1).max(100).default(50) }), response: external_exports.object({ bills: external_exports.array(billSchema.omit({ items: true })) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const q = args.search.trim();
@@ -18962,7 +19299,7 @@ var Actions = {
       return { id: bill.id, bill_number: bill.billNumber ?? "Pending", outlet_id: bill.outletId, outlet_name: outletName, outlet_address: outletAddress, customer_id: bill.customerId, customer_name: customerName ?? "Walk-in Customer", bill_timestamp: bill.billTimestamp.toISOString(), subtotal: bill.subtotal, discount: bill.discount, tax: bill.tax, total: bill.total, original_total: bill.total, returned_amount: returnedAmount, net_amount: money2(Math.max(0, bill.total - returnedAmount)), return_status: returnStatus, payment_method: bill.paymentMethod, status: bill.status };
     }) };
   } }),
-  getBill: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string() }), response: external_exports.object({ bill: billSchema.nullable() }), async handler(ctx, args) {
+  getBill: defineAction({ description: "Returns one bill with its items and return status.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string() }), response: external_exports.object({ bill: billSchema.nullable() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const row = (await db.select({ bill: bills, outletName: outlets.name, outletAddress: outlets.address, customerName: customers.name }).from(bills).innerJoin(outlets, eq(bills.outletId, outlets.id)).leftJoin(customers, eq(bills.customerId, customers.id)).where(eq(bills.id, args.id)).limit(1))[0];
@@ -18975,7 +19312,7 @@ var Actions = {
     const returnStatus = b.status === "cancelled" ? "cancelled" : b.status === "held" ? "held" : returnedQuantity <= 0 ? "completed" : returnedQuantity >= purchasedQuantity ? "fully_returned" : "partially_returned";
     return { bill: { id: b.id, bill_number: b.billNumber ?? "Pending", outlet_id: b.outletId, outlet_name: row.outletName, outlet_address: row.outletAddress, customer_id: b.customerId, customer_name: row.customerName ?? "Walk-in Customer", bill_timestamp: b.billTimestamp.toISOString(), subtotal: b.subtotal, discount: b.discount, tax: b.tax, total: b.total, original_total: b.total, returned_amount: returnedAmount, net_amount: money2(Math.max(0, b.total - returnedAmount)), return_status: returnStatus, payment_method: b.paymentMethod, status: b.status, items: items.map((i) => ({ id: i.id, product_id: i.productId, product_name_snapshot: i.productNameSnapshot, category_name_snapshot: i.categoryNameSnapshot, quantity: i.quantity, returned_quantity: returned.filter((r) => r.billItemId === i.id).reduce((s, r) => s + r.quantity, 0), selling_price: i.sellingPrice, cost_price: i.costPrice, line_total: i.lineTotal })) } };
   } }),
-  createReturn: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), bill_id: external_exports.string(), reason: returnReasonSchema, items: external_exports.array(external_exports.object({ bill_item_id: external_exports.string(), quantity: external_exports.number().int().min(1) })).min(1), restockable: external_exports.boolean().default(false), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), return_numbers: external_exports.array(external_exports.string()).optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  createReturn: defineAction({ description: "Records a customer return against a completed bill, optionally restocking the items.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), bill_id: external_exports.string(), reason: returnReasonSchema, items: external_exports.array(external_exports.object({ bill_item_id: external_exports.string(), quantity: external_exports.number().int().min(1) })).min(1), restockable: external_exports.boolean().default(false), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), return_numbers: external_exports.array(external_exports.string()).optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const bill = (await db.select().from(bills).where(eq(bills.id, args.bill_id)).limit(1))[0];
@@ -19008,7 +19345,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, return_numbers: numbers };
   } }),
-  recordWastage: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), product_id: external_exports.string(), quantity: external_exports.number().positive(), reason: wasteReasonSchema, timestamp: external_exports.string(), notes: external_exports.string().max(500).optional(), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), cost: external_exports.number().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  recordWastage: defineAction({ description: "Records product wastage at an outlet and deducts it from stock.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), product_id: external_exports.string(), quantity: external_exports.number().positive(), reason: wasteReasonSchema, timestamp: external_exports.string(), notes: external_exports.string().max(500).optional(), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), cost: external_exports.number().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     if (!canAccessOutlet(access, args.outlet_id)) return { ok: false, error: "You do not have access to this outlet." };
@@ -19030,7 +19367,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, id: wasteId, cost };
   } }),
-  saveOutletCosts: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), period_month: external_exports.number().int().min(1).max(12), period_year: external_exports.number().int().min(2e3).max(2200), rent: external_exports.number().min(0), staff_cost: external_exports.number().min(0), utilities: external_exports.number().min(0), other_costs: external_exports.number().min(0), notes: external_exports.string().max(500).optional(), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  saveOutletCosts: defineAction({ description: "Saves the monthly rent, staff, utility and other operating costs of an outlet.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), period_month: external_exports.number().int().min(1).max(12), period_year: external_exports.number().int().min(2e3).max(2200), rent: external_exports.number().min(0), staff_cost: external_exports.number().min(0), utilities: external_exports.number().min(0), other_costs: external_exports.number().min(0), notes: external_exports.string().max(500).optional(), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     if (!canAccessOutlet(access, args.outlet_id)) return { ok: false, error: "You do not have access to this outlet." };
@@ -19045,13 +19382,13 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  listOperations: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), limit: external_exports.number().int().min(1).max(100).default(50) }), response: external_exports.object({ returns: external_exports.array(external_exports.object({ id: external_exports.string(), return_number: external_exports.string(), bill_number: external_exports.string(), outlet_name: external_exports.string(), product_name: external_exports.string(), quantity: external_exports.number(), amount: external_exports.number(), reason: external_exports.string(), timestamp: external_exports.string() })), wastage: external_exports.array(external_exports.object({ id: external_exports.string(), outlet_name: external_exports.string(), product_name: external_exports.string(), quantity: external_exports.number(), unit_cost: external_exports.number(), cost: external_exports.number(), reason: external_exports.string(), timestamp: external_exports.string(), notes: external_exports.string().nullable() })), costs: external_exports.array(external_exports.object({ id: external_exports.string(), outlet_id: external_exports.string(), outlet_name: external_exports.string(), period_month: external_exports.number(), period_year: external_exports.number(), rent: external_exports.number(), staff_cost: external_exports.number(), utilities: external_exports.number(), other_costs: external_exports.number(), notes: external_exports.string().nullable() })) }), async handler(ctx, args) {
+  listOperations: defineAction({ description: "Lists recent returns, wastage records and monthly outlet costs.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), limit: external_exports.number().int().min(1).max(100).default(50) }), response: external_exports.object({ returns: external_exports.array(external_exports.object({ id: external_exports.string(), return_number: external_exports.string(), bill_number: external_exports.string(), outlet_name: external_exports.string(), product_name: external_exports.string(), quantity: external_exports.number(), amount: external_exports.number(), reason: external_exports.string(), timestamp: external_exports.string() })), wastage: external_exports.array(external_exports.object({ id: external_exports.string(), outlet_name: external_exports.string(), product_name: external_exports.string(), quantity: external_exports.number(), unit_cost: external_exports.number(), cost: external_exports.number(), reason: external_exports.string(), timestamp: external_exports.string(), notes: external_exports.string().nullable() })), costs: external_exports.array(external_exports.object({ id: external_exports.string(), outlet_id: external_exports.string(), outlet_name: external_exports.string(), period_month: external_exports.number(), period_year: external_exports.number(), rent: external_exports.number(), staff_cost: external_exports.number(), utilities: external_exports.number(), other_costs: external_exports.number(), notes: external_exports.string().nullable() })) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const [returns, waste, costs] = await Promise.all([db.select({ row: returnRecords, billNumber: bills.billNumber, outletName: outlets.name, productName: products.name }).from(returnRecords).innerJoin(bills, eq(returnRecords.billId, bills.id)).innerJoin(outlets, eq(returnRecords.outletId, outlets.id)).innerJoin(products, eq(returnRecords.productId, products.id)).orderBy(desc(returnRecords.returnTimestamp)).limit(args.limit), db.select({ row: wastage, outletName: outlets.name, productName: products.name }).from(wastage).innerJoin(outlets, eq(wastage.outletId, outlets.id)).innerJoin(products, eq(wastage.productId, products.id)).orderBy(desc(wastage.wastageTimestamp)).limit(args.limit), db.select({ row: outletCosts, outletName: outlets.name }).from(outletCosts).innerJoin(outlets, eq(outletCosts.outletId, outlets.id)).orderBy(desc(outletCosts.periodYear), desc(outletCosts.periodMonth)).limit(args.limit)]);
     return { returns: returns.filter(({ row }) => canAccessOutlet(access, row.outletId)).map(({ row, billNumber, outletName, productName }) => ({ id: row.id, return_number: row.returnNumber, bill_number: billNumber ?? "Pending", outlet_name: outletName, product_name: productName, quantity: row.quantity, amount: row.returnAmount, reason: row.reason, timestamp: row.returnTimestamp.toISOString() })), wastage: waste.filter(({ row }) => access.role !== "cashier" && canAccessOutlet(access, row.outletId)).map(({ row, outletName, productName }) => ({ id: row.id, outlet_name: outletName, product_name: productName, quantity: row.quantity, unit_cost: row.unitCost, cost: row.wastageCost, reason: row.reason, timestamp: row.wastageTimestamp.toISOString(), notes: row.notes })), costs: costs.filter(({ row }) => access.role !== "cashier" && canAccessOutlet(access, row.outletId)).map(({ row, outletName }) => ({ id: row.id, outlet_id: row.outletId, outlet_name: outletName, period_month: row.periodMonth, period_year: row.periodYear, rent: row.rent, staff_cost: row.staffCost, utilities: row.utilities, other_costs: row.otherCosts, notes: row.notes })) };
   } }),
-  getProfitability: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), start: external_exports.string(), end: external_exports.string(), outlet_id: external_exports.string().nullable() }), response: external_exports.object({ outlets: external_exports.array(profitSchema), totals: profitSchema, alerts: external_exports.array(external_exports.string()) }), async handler(ctx, args) {
+  getProfitability: defineAction({ description: "Calculates outlet profitability, margins and alerts for a date range using the verified P&L definitions.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), start: external_exports.string(), end: external_exports.string(), outlet_id: external_exports.string().nullable() }), response: external_exports.object({ outlets: external_exports.array(profitSchema), totals: profitSchema, alerts: external_exports.array(external_exports.string()) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -19090,6 +19427,7 @@ var Actions = {
     return { outlets: calculated, totals: total, alerts };
   } }),
   runIntelligenceScan: defineAction({
+    description: "Runs the Isolation Forest anomaly scan over recent outlet performance and stores new signals.",
     request: external_exports.object({ auth_token: external_exports.string().optional().default(""), actor_role: roleSchema }),
     response: external_exports.object({ ok: external_exports.boolean(), status: external_exports.enum(["completed", "insufficient_data", "failed"]), signal_count: external_exports.number(), high_attention_count: external_exports.number(), message: external_exports.string(), run_id: external_exports.string().optional() }),
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.runIsolationForest],
@@ -19154,6 +19492,7 @@ var Actions = {
     }
   }),
   getIntelligence: defineAction({
+    description: "Returns stored anomaly signals, outlet health and the latest ML scan status.",
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser],
     request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string().nullable().default(null), severity: severitySchema.nullable().default(null), anomaly_type: anomalyTypeSchema.nullable().default(null), investigation_status: investigationSchema.nullable().default(null), start: external_exports.string().nullable().default(null), end: external_exports.string().nullable().default(null) }),
     response: external_exports.object({ model_status: external_exports.enum(["active", "waiting", "unavailable"]), last_run: intelligenceRunSchema.nullable(), events: external_exports.array(anomalySchema), outlets: external_exports.array(external_exports.object({ outlet_id: external_exports.string(), outlet_name: external_exports.string(), city: external_exports.string(), status: external_exports.enum(["stable", "watch", "elevated", "high_attention"]), active_signals: external_exports.number(), net_profit: external_exports.number(), return_rate: external_exports.number(), wastage_cost: external_exports.number(), profit_margin: external_exports.number() })), operational_health: external_exports.enum(["Stable", "Watch", "Elevated Risk"]), unresolved_count: external_exports.number(), high_attention_count: external_exports.number(), severity_logic: external_exports.string() }),
@@ -19192,6 +19531,7 @@ var Actions = {
     }
   }),
   generateDemandForecast: defineAction({
+    description: "Starts demand forecast generation from completed POS history.",
     request: external_exports.object({ auth_token: external_exports.string().optional().default(""), actor_role: roleSchema, horizon_hours: external_exports.union([external_exports.literal(24), external_exports.literal(168)]).default(168) }),
     response: external_exports.object({ ok: external_exports.boolean(), status: external_exports.enum(["completed", "insufficient_data", "failed", "running", "starting"]), forecast_count: external_exports.number(), message: external_exports.string(), run_id: external_exports.string().optional(), job_id: external_exports.string().optional() }),
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.startDemandForecastJob],
@@ -19249,6 +19589,7 @@ var Actions = {
     }
   }),
   pollDemandForecast: defineAction({
+    description: "Checks a running forecast job and stores its results when it finishes.",
     request: external_exports.object({ auth_token: external_exports.string().optional().default(""), actor_role: roleSchema, job_id: external_exports.string().min(1), horizon_hours: external_exports.union([external_exports.literal(24), external_exports.literal(168)]).default(168) }),
     response: external_exports.object({ ok: external_exports.boolean(), status: external_exports.enum(["completed", "insufficient_data", "failed", "running", "starting"]), forecast_count: external_exports.number(), message: external_exports.string(), run_id: external_exports.string().optional(), job_id: external_exports.string().optional() }),
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.pollDemandForecastJob],
@@ -19296,7 +19637,7 @@ var Actions = {
       return { ok: true, status: "completed", forecast_count: count, message: result.message, run_id: jobRunId, job_id: args.job_id };
     }
   }),
-  saveWorkforceSettings: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), orders_per_staff_hour: external_exports.number().positive().max(1e3), staffing_buffer_percent: external_exports.number().min(0).max(100), minimum_staff: external_exports.number().int().min(0).max(100), maximum_staff: external_exports.number().int().min(1).max(200), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  saveWorkforceSettings: defineAction({ description: "Saves the global workforce planning assumptions.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), orders_per_staff_hour: external_exports.number().positive().max(1e3), staffing_buffer_percent: external_exports.number().min(0).max(100), minimum_staff: external_exports.number().int().min(0).max(100), maximum_staff: external_exports.number().int().min(1).max(200), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     if (args.maximum_staff < args.minimum_staff) return { ok: false, error: "Maximum staff must be at least the minimum staff." };
@@ -19309,7 +19650,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  generateWeeklyStaffPlan: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), rows: external_exports.number(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  generateWeeklyStaffPlan: defineAction({ description: "Builds the weekly staff plan from the latest stored demand forecast.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), rows: external_exports.number(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     if (!["manager", "owner"].includes(access.role)) return { ok: false, rows: 0, error: "Manager or owner access is required." };
     const db = supabaseDb(ctx, args.auth_token);
@@ -19330,7 +19671,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, rows: plans.length };
   } }),
-  setScheduledStaff: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), plan_id: external_exports.string(), scheduled_staff: external_exports.number().int().min(0).max(999) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  setScheduledStaff: defineAction({ description: "Sets the scheduled staff count on one staff plan row.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), plan_id: external_exports.string(), scheduled_staff: external_exports.number().int().min(0).max(999) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -19343,6 +19684,7 @@ var Actions = {
     return { ok: true };
   } }),
   getDemandIntelligence: defineAction({
+    description: "Returns demand forecasts, hourly history, workforce settings and related signals.",
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser],
     request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string().nullable().default(null), horizon_hours: external_exports.union([external_exports.literal(24), external_exports.literal(168)]).default(168) }),
     response: external_exports.object({ status: forecastStatusSchema, last_run: forecastRunSchema.nullable(), outlets: external_exports.array(outletSchema), forecasts: external_exports.array(forecastRowSchema), history: external_exports.array(historicalDemandSchema), settings: workforceSchema, latest_anomaly_by_outlet: external_exports.record(external_exports.string(), external_exports.string()), message: external_exports.string() }),
@@ -19372,6 +19714,7 @@ var Actions = {
     }
   }),
   getCommandCenter: defineAction({
+    description: "Returns the multi-outlet command center: KPIs, outlet comparison, insights, anomalies, forecasts and staffing.",
     privileged: [privileged.supabaseData, privileged.verifySupabaseUser],
     request: external_exports.object({ auth_token: external_exports.string().optional().default(""), start: external_exports.string(), end: external_exports.string(), outlet_id: external_exports.string().nullable().default(null) }),
     response: external_exports.object({
@@ -19518,7 +19861,7 @@ var Actions = {
       }), trend: [...trendMap.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([date5, value]) => ({ date: date5, revenue: money2(value.revenue), contribution: money2(value.contribution) })), source_status: { profitability: "available", anomalies: intelRuns[0]?.status === "failed" ? "unavailable" : intelRuns[0]?.status === "completed" ? "available" : "waiting", forecast: lastForecast?.status === "failed" ? "unavailable" : lastForecast?.status === "completed" ? "available" : "waiting" } };
     }
   }),
-  updateBusinessInsightStatus: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), status: investigationSchema, actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  updateBusinessInsightStatus: defineAction({ description: "Updates the investigation status of a business insight.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), status: investigationSchema, actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -19530,7 +19873,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  getGlobalAlerts: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ unread: external_exports.number(), groups: external_exports.object({ high_attention: external_exports.array(external_exports.object({ id: external_exports.string(), title: external_exports.string(), source: external_exports.string() })), elevated: external_exports.array(external_exports.object({ id: external_exports.string(), title: external_exports.string(), source: external_exports.string() })), watch: external_exports.array(external_exports.object({ id: external_exports.string(), title: external_exports.string(), source: external_exports.string() })) }) }), async handler(ctx, args) {
+  getGlobalAlerts: defineAction({ description: "Returns unresolved intelligence alerts grouped by severity for the header bell.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default("") }), response: external_exports.object({ unread: external_exports.number(), groups: external_exports.object({ high_attention: external_exports.array(external_exports.object({ id: external_exports.string(), title: external_exports.string(), source: external_exports.string() })), elevated: external_exports.array(external_exports.object({ id: external_exports.string(), title: external_exports.string(), source: external_exports.string() })), watch: external_exports.array(external_exports.object({ id: external_exports.string(), title: external_exports.string(), source: external_exports.string() })) }) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -19544,9 +19887,12 @@ var Actions = {
       return true;
     });
     const item = (row) => ({ id: row.id, title: row.title, source: row.insightType.replaceAll("_", " ") });
-    return { unread: rows.length, groups: { high_attention: rows.filter((row) => row.severity === "high_attention").slice(0, 8).map(item), elevated: rows.filter((row) => row.severity === "elevated").slice(0, 8).map(item), watch: rows.filter((row) => row.severity === "watch" || row.severity === "informational").slice(0, 8).map(item) } };
+    const anomalyAll = await db.select().from(anomalyEvents).orderBy(desc(anomalyEvents.eventTimestamp)).limit(200);
+    const anomalyRows = anomalyAll.filter((row) => (row.investigationStatus === "new" || row.investigationStatus === "reviewing") && canAccessOutlet(access, row.outletId));
+    const anomalyItem = (row) => ({ id: `anomaly:${row.id}`, title: row.summary, source: "anomaly" });
+    return { unread: rows.length + anomalyRows.length, groups: { high_attention: [...rows.filter((row) => row.severity === "high_attention").map(item), ...anomalyRows.filter((row) => row.severity === "high_attention").map(anomalyItem)].slice(0, 8), elevated: [...rows.filter((row) => row.severity === "elevated").map(item), ...anomalyRows.filter((row) => row.severity === "elevated").map(anomalyItem)].slice(0, 8), watch: [...rows.filter((row) => row.severity === "watch" || row.severity === "informational").map(item), ...anomalyRows.filter((row) => row.severity === "watch").map(anomalyItem)].slice(0, 8) } };
   } }),
-  globalSearch: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), query: external_exports.string().trim().min(2).max(100) }), response: external_exports.object({ results: external_exports.array(external_exports.object({ id: external_exports.string(), type: external_exports.enum(["Outlet", "Bill", "Product", "Customer", "Anomaly", "Insight"]), title: external_exports.string(), subtitle: external_exports.string(), target: external_exports.enum(["command", "billing", "history", "profit", "intelligence", "demand"]) })) }), async handler(ctx, args) {
+  globalSearch: defineAction({ description: "Searches outlets, bills, products, customers, anomalies and insights the employee can access.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), query: external_exports.string().trim().min(2).max(100) }), response: external_exports.object({ results: external_exports.array(external_exports.object({ id: external_exports.string(), type: external_exports.enum(["Outlet", "Bill", "Product", "Customer", "Anomaly", "Insight"]), title: external_exports.string(), subtitle: external_exports.string(), target: external_exports.enum(["command", "billing", "history", "profit", "intelligence", "demand"]) })) }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const q = args.query.toLowerCase();
@@ -19560,7 +19906,7 @@ var Actions = {
     for (const row of insightRows) if (access.role !== "cashier" && (!row.outletId || canAccessOutlet(access, row.outletId)) && `${row.title} ${row.description} ${row.insightType}`.toLowerCase().includes(q)) results.push({ id: row.id, type: "Insight", title: row.title, subtitle: row.description, target: "command" });
     return { results: results.slice(0, 20) };
   } }),
-  getInventory: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string().nullable().default(null), product_id: external_exports.string().nullable().default(null) }), response: external_exports.object({ items: external_exports.array(inventoryRowSchema), movements: external_exports.array(movementSchema), kpis: external_exports.object({ total_skus: external_exports.number(), low_stock: external_exports.number(), critical: external_exports.number(), out_of_stock: external_exports.number(), inventory_value: external_exports.number(), projected_risks: external_exports.number() }), fast_movers: external_exports.array(external_exports.object({ product_id: external_exports.string(), product_name: external_exports.string(), units: external_exports.number() })), low_movement: external_exports.array(external_exports.object({ product_id: external_exports.string(), product_name: external_exports.string(), units: external_exports.number() })), allow_negative_stock: external_exports.boolean(), updated_at: external_exports.string() }), async handler(ctx, args) {
+  getInventory: defineAction({ description: "Returns outlet stock levels, movement history, stock KPIs and replenishment signals.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string().nullable().default(null), product_id: external_exports.string().nullable().default(null) }), response: external_exports.object({ items: external_exports.array(inventoryRowSchema), movements: external_exports.array(movementSchema), kpis: external_exports.object({ total_skus: external_exports.number(), low_stock: external_exports.number(), critical: external_exports.number(), out_of_stock: external_exports.number(), inventory_value: external_exports.number(), projected_risks: external_exports.number() }), fast_movers: external_exports.array(external_exports.object({ product_id: external_exports.string(), product_name: external_exports.string(), units: external_exports.number() })), low_movement: external_exports.array(external_exports.object({ product_id: external_exports.string(), product_name: external_exports.string(), units: external_exports.number() })), allow_negative_stock: external_exports.boolean(), updated_at: external_exports.string() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     const db = supabaseDb(ctx, args.auth_token);
     const now = /* @__PURE__ */ new Date();
@@ -19606,7 +19952,7 @@ var Actions = {
     const movers = [...items].sort((a, b) => b.units_sold_30d - a.units_sold_30d);
     return { items, movements, kpis: { total_skus: items.length, low_stock: low, critical, out_of_stock: out, inventory_value: money2(items.reduce((sum, row) => sum + row.stock_value, 0)), projected_risks: items.filter((row) => row.projected_pressure).length }, fast_movers: movers.filter((row) => row.units_sold_30d > 0).slice(0, 5).map((row) => ({ product_id: row.product_id, product_name: row.product_name, units: row.units_sold_30d })), low_movement: movers.slice().reverse().slice(0, 5).map((row) => ({ product_id: row.product_id, product_name: row.product_name, units: row.units_sold_30d })), allow_negative_stock: settingRows[0]?.allowNegativeStock ?? false, updated_at: now.toISOString() };
   } }),
-  configureInventory: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), product_id: external_exports.string(), current_quantity: external_exports.number().min(0), minimum_quantity: external_exports.number().min(0), maximum_quantity: external_exports.number().min(0), reorder_point: external_exports.number().min(0), reorder_quantity: external_exports.number().min(0), lead_time_days: external_exports.number().int().min(0).max(365), safety_stock: external_exports.number().min(0), minimum_order_quantity: external_exports.number().min(0), reason: external_exports.string().trim().min(3).max(300) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  configureInventory: defineAction({ description: "Configures or corrects the stock settings of a product at an outlet with an audited adjustment.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), product_id: external_exports.string(), current_quantity: external_exports.number().min(0), minimum_quantity: external_exports.number().min(0), maximum_quantity: external_exports.number().min(0), reorder_point: external_exports.number().min(0), reorder_quantity: external_exports.number().min(0), lead_time_days: external_exports.number().int().min(0).max(365), safety_stock: external_exports.number().min(0), minimum_order_quantity: external_exports.number().min(0), reason: external_exports.string().trim().min(3).max(300) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     if (!canAccessOutlet(access, args.outlet_id)) return { ok: false, error: "You do not have access to this outlet." };
@@ -19625,7 +19971,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  recordInventoryReceipt: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), supplier: external_exports.string().trim().min(2).max(120), purchase_reference: external_exports.string().trim().min(2).max(120), receipt_date: external_exports.string(), items: external_exports.array(external_exports.object({ product_id: external_exports.string(), quantity: external_exports.number().positive(), unit_cost: external_exports.number().min(0) })).min(1) }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  recordInventoryReceipt: defineAction({ description: "Confirms a purchase receipt and increases stock at an outlet.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), supplier: external_exports.string().trim().min(2).max(120), purchase_reference: external_exports.string().trim().min(2).max(120), receipt_date: external_exports.string(), items: external_exports.array(external_exports.object({ product_id: external_exports.string(), quantity: external_exports.number().positive(), unit_cost: external_exports.number().min(0) })).min(1) }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     if (!canAccessOutlet(access, args.outlet_id)) return { ok: false, error: "You do not have access to this outlet." };
@@ -19643,7 +19989,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, id: receiptId };
   } }),
-  adjustInventory: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), product_id: external_exports.string(), quantity_change: external_exports.number().refine((value) => value !== 0), reason: external_exports.string().trim().min(3).max(300) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  adjustInventory: defineAction({ description: "Records a manual stock adjustment with a reason.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string(), product_id: external_exports.string(), quantity_change: external_exports.number().refine((value) => value !== 0), reason: external_exports.string().trim().min(3).max(300) }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     if (!canAccessOutlet(access, args.outlet_id)) return { ok: false, error: "You do not have access to this outlet." };
@@ -19661,7 +20007,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  createInventoryTransfer: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), from_outlet_id: external_exports.string(), to_outlet_id: external_exports.string(), notes: external_exports.string().max(300).optional(), items: external_exports.array(external_exports.object({ product_id: external_exports.string(), quantity: external_exports.number().positive() })).min(1) }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  createInventoryTransfer: defineAction({ description: "Creates a pending stock transfer between two outlets.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), from_outlet_id: external_exports.string(), to_outlet_id: external_exports.string(), notes: external_exports.string().max(300).optional(), items: external_exports.array(external_exports.object({ product_id: external_exports.string(), quantity: external_exports.number().positive() })).min(1) }), response: external_exports.object({ ok: external_exports.boolean(), id: external_exports.string().optional(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     if (args.from_outlet_id === args.to_outlet_id) return { ok: false, error: "Source and destination outlets must be different." };
@@ -19674,7 +20020,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true, id: transferId };
   } }),
-  completeInventoryTransfer: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  completeInventoryTransfer: defineAction({ description: "Completes a stock transfer, moving quantities and writing both ledger movements.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string() }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -19702,7 +20048,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { ok: true };
   } }),
-  reconcileInventory: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string().nullable().default(null), product_id: external_exports.string().nullable().default(null) }), response: external_exports.object({ rows: external_exports.array(external_exports.object({ inventory_id: external_exports.string(), outlet_id: external_exports.string(), outlet_name: external_exports.string(), product_id: external_exports.string(), product_name: external_exports.string(), opening_stock: external_exports.number(), movement_total: external_exports.number(), expected_stock: external_exports.number(), current_stock: external_exports.number(), difference: external_exports.number(), passes: external_exports.boolean() })), all_pass: external_exports.boolean(), skus_checked: external_exports.number(), outlets_checked: external_exports.number(), discrepancies_found: external_exports.number(), verified_at: external_exports.string() }), async handler(ctx, args) {
+  reconcileInventory: defineAction({ description: "Verifies that opening stock plus the movement ledger equals current stock for every SKU.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), outlet_id: external_exports.string().nullable().default(null), product_id: external_exports.string().nullable().default(null) }), response: external_exports.object({ rows: external_exports.array(external_exports.object({ inventory_id: external_exports.string(), outlet_id: external_exports.string(), outlet_name: external_exports.string(), product_id: external_exports.string(), product_name: external_exports.string(), opening_stock: external_exports.number(), movement_total: external_exports.number(), expected_stock: external_exports.number(), current_stock: external_exports.number(), difference: external_exports.number(), passes: external_exports.boolean() })), all_pass: external_exports.boolean(), skus_checked: external_exports.number(), outlets_checked: external_exports.number(), discrepancies_found: external_exports.number(), verified_at: external_exports.string() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -19718,7 +20064,7 @@ var Actions = {
     ctx.invalidateQueries();
     return { rows, all_pass: rows.every((row) => row.passes), skus_checked: rows.length, outlets_checked: new Set(rows.map((row) => row.outlet_id)).size, discrepancies_found: rows.filter((row) => !row.passes).length, verified_at: verifiedAt.toISOString() };
   } }),
-  updateInvestigationStatus: defineAction({ privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), status: investigationSchema, actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
+  updateInvestigationStatus: defineAction({ description: "Updates the investigation status of an anomaly signal.", privileged: [privileged.supabaseData, privileged.verifySupabaseUser], request: external_exports.object({ auth_token: external_exports.string().optional().default(""), id: external_exports.string(), status: investigationSchema, actor_role: roleSchema }), response: external_exports.object({ ok: external_exports.boolean(), error: external_exports.string().optional() }), async handler(ctx, args) {
     const access = await getAccess(ctx, args.auth_token);
     requireRole(access, ["manager", "owner"]);
     const db = supabaseDb(ctx, args.auth_token);
@@ -19729,7 +20075,547 @@ var Actions = {
     await logAudit(ctx, access, args.status === "resolved" ? "anomaly_resolved" : "anomaly_marked_reviewing", "anomaly", row.id, row.outletId, { status: args.status });
     ctx.invalidateQueries();
     return { ok: true };
-  } })
+  } }),
+  getOwnerAlerts: defineAction({
+    description: "Returns the current urgent owner alerts: unresolved high-attention anomalies and business insights, out-of-stock and critical-stock emergencies, and anomaly scan failures, each with what happened, the outlet and what needs attention. Also reports whether the background hourly alert scan is configured on this server, so the panel can say honestly whether alerts can be sent while the app is closed.",
+    privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.alertScanStatus],
+    request: external_exports.object({ auth_token: external_exports.string().optional().default("") }),
+    response: external_exports.object({ alerts: external_exports.array(ownerAlertSchema), emergency_count: external_exports.number(), urgent_count: external_exports.number(), checked_at: external_exports.string(), background_configured: external_exports.boolean() }),
+    async handler(ctx, args) {
+      const access = await getAccess(ctx, args.auth_token);
+      requireRole(access, ["manager", "owner"]);
+      const [alerts, scanStatus] = await Promise.all([
+        loadOwnerAlerts(ctx, access),
+        ctx.executePrivileged(privileged.alertScanStatus, {}).catch(() => ({ configured: false }))
+      ]);
+      return { alerts, emergency_count: alerts.filter((alert) => alert.level === "emergency").length, urgent_count: alerts.filter((alert) => alert.level === "urgent").length, checked_at: (/* @__PURE__ */ new Date()).toISOString(), background_configured: scanStatus.configured };
+    }
+  }),
+  runOwnerAlertCheck: defineAction({
+    description: "Checks for urgent RetailIQ alerts right now and, if there are new ones not sent in the last 24 hours, tasks the owner's agent with messaging the owner (WhatsApp, email or chat) with what happened, the outlet and what needs attention.",
+    privileged: [privileged.supabaseData, privileged.verifySupabaseUser],
+    request: external_exports.object({ auth_token: external_exports.string().optional().default("") }),
+    response: external_exports.object({ status: external_exports.enum(["sent", "no_new_alerts", "no_alerts"]), new_alerts: external_exports.number(), total_alerts: external_exports.number(), checked_at: external_exports.string() }),
+    async handler(ctx, args) {
+      const access = await getAccess(ctx, args.auth_token);
+      requireRole(access, ["manager", "owner"]);
+      const alerts = await loadOwnerAlerts(ctx, access);
+      const sent = await dispatchAlerts(ctx, alerts);
+      return { status: alerts.length === 0 ? "no_alerts" : sent > 0 ? "sent" : "no_new_alerts", new_alerts: sent, total_alerts: alerts.length, checked_at: (/* @__PURE__ */ new Date()).toISOString() };
+    }
+  }),
+  dispatchOwnerAlerts: defineAction({
+    description: "Scheduled owner-alert scan: reads real anomalies, insights and stock emergencies with the server-only service key, and tasks the owner's agent with messaging the owner about any new urgent alert not already sent in the last 24 hours. Returns counts only, never alert contents.",
+    privileged: [privileged.scanOwnerAlerts],
+    request: external_exports.object({}),
+    response: external_exports.object({ status: external_exports.enum(["sent", "no_new_alerts", "no_alerts", "not_configured"]), new_alerts: external_exports.number(), total_alerts: external_exports.number(), checked_at: external_exports.string() }),
+    async handler(ctx) {
+      const scan = await ctx.executePrivileged(privileged.scanOwnerAlerts, {});
+      const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+      if (!scan.configured) return { status: "not_configured", new_alerts: 0, total_alerts: 0, checked_at: checkedAt };
+      const str = (value) => value == null ? "" : String(value);
+      const num = (value) => typeof value === "number" ? value : Number(value ?? 0) || 0;
+      const outletNameById = new Map(scan.outlets.map((row) => [str(row.id), str(row.name)]));
+      const alerts = buildOwnerAlerts({
+        anomalies: scan.anomalies.map((row) => ({ id: str(row.id), outlet_name: outletNameById.get(str(row.outlet_id)) ?? str(row.outlet_id), severity: str(row.severity), anomaly_type: str(row.anomaly_type), score: num(row.anomaly_score), summary: str(row.summary), recommendation: str(row.recommendation), at: str(row.event_timestamp) })),
+        insights: scan.insights.map((row) => ({ id: str(row.id), type: str(row.insight_type), outlet_name: row.outlet_id ? outletNameById.get(str(row.outlet_id)) ?? str(row.outlet_id) : null, severity: str(row.severity), title: str(row.title), description: str(row.description), at: str(row.generated_at) })),
+        stock: scan.stock.map((row) => ({ outlet_id: str(row.outlet_id), outlet_name: str(row.outlet_name), product_name: str(row.product_name), current_quantity: num(row.current_quantity), minimum_quantity: num(row.minimum_quantity), reorder_point: num(row.reorder_point) })),
+        latest_run: scan.latest_run ? { status: str(scan.latest_run.status), at: str(scan.latest_run.started_at) } : null
+      }, checkedAt);
+      const sent = await dispatchAlerts(ctx, alerts);
+      return { status: alerts.length === 0 ? "no_alerts" : sent > 0 ? "sent" : "no_new_alerts", new_alerts: sent, total_alerts: alerts.length, checked_at: checkedAt };
+    }
+  }),
+  planAgentWrite: defineAction({
+    description: "Owner only: turns a chat command (make a bill, record a return, adjust stock, record wastage, save outlet costs) into a validated proposal stating exactly what will change. Writes nothing; the change happens only when the owner confirms via executeAgentWrite.",
+    privileged: [privileged.supabaseData, privileged.verifySupabaseUser],
+    request: external_exports.object({ auth_token: external_exports.string().optional().default(""), message: external_exports.string().trim().min(1).max(500) }),
+    response: external_exports.object({ kind: external_exports.enum(["proposal", "not_a_write", "error"]), proposal_id: external_exports.string().nullable(), intent: external_exports.string().nullable(), summary: external_exports.string(), error: external_exports.string().optional() }),
+    async handler(ctx, args) {
+      let access;
+      try {
+        access = await getAccess(ctx, args.auth_token);
+      } catch {
+        return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Your session could not be verified - it may have expired. Sign out and sign in again, then give the command. Nothing was changed." };
+      }
+      if (access.role !== "owner") return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Only the owner can give the agent write commands." };
+      const db = supabaseDb(ctx, args.auth_token);
+      const planData = await Promise.all([
+        db.select().from(outlets).orderBy(asc(outlets.name)),
+        db.select().from(products).orderBy(asc(products.name)),
+        db.select().from(inventory),
+        db.select().from(customers),
+        db.select().from(bills).where(eq(bills.status, "completed")).orderBy(desc(bills.billTimestamp)).limit(30),
+        db.select().from(billItems),
+        db.select().from(outletCosts)
+      ]).catch(() => null);
+      if (!planData) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Your RetailIQ data could not be read just now, so the command could not be prepared. Nothing was changed." };
+      const [outletRows, productRows, stockRows, customerRows, recentBills, billItemRows, costRows] = planData;
+      const context = {
+        outlets: outletRows.map((row) => ({ id: row.id, name: row.name, code: row.code, city: row.city, is_active: row.isActive })),
+        products: productRows.map((row) => ({ id: row.id, name: row.name, sku: row.sku, selling_price: row.sellingPrice, is_active: row.isActive })),
+        stock: stockRows.map((row) => ({ outlet_id: row.outletId, product_id: row.productId, current_quantity: row.currentQuantity })),
+        customers: customerRows.map((row) => ({ id: row.id, name: row.name, phone: row.phone })),
+        recent_bills: recentBills.map((bill) => ({ bill_number: bill.billNumber, outlet_id: bill.outletId, total: bill.total, items: billItemRows.filter((item) => item.billId === bill.id).map((item) => ({ product_id: item.productId, product_name: item.productNameSnapshot, quantity: item.quantity })) })),
+        current_costs: costRows.map((row) => ({ outlet_id: row.outletId, period_month: row.periodMonth, period_year: row.periodYear, rent: row.rent, staff_cost: row.staffCost, utilities: row.utilities, other_costs: row.otherCosts }))
+      };
+      let plan;
+      try {
+        plan = await ctx.inference.complete(`CONTEXT (JSON, the only valid IDs):
+${JSON.stringify(context)}
+
+Owner command: ${args.message}`, { system: AGENT_PLAN_SYSTEM, schema: agentPlanSchema, timeout_secs: 60 });
+      } catch {
+        return { kind: "error", proposal_id: null, intent: null, summary: "", error: "The AI service is unavailable right now, so the command could not be prepared. Nothing was changed." };
+      }
+      if (plan.intent === "none") {
+        return plan.is_command ? { kind: "error", proposal_id: null, intent: null, summary: "", error: plan.explanation || "The command is missing details. Nothing was changed." } : { kind: "not_a_write", proposal_id: null, intent: null, summary: "" };
+      }
+      const outlet = plan.outlet_id ? outletRows.find((row) => row.id === plan.outlet_id) : void 0;
+      const productById = new Map(productRows.map((row) => [row.id, row]));
+      let params = null;
+      let summary = "";
+      if (plan.intent === "create_bill") {
+        if (!outlet || !outlet.isActive) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Name an active outlet for the bill. Nothing was changed." };
+        const items = plan.items.filter((item) => Number.isInteger(item.quantity) && item.quantity >= 1 && item.quantity <= 999 && productById.get(item.product_id)?.isActive);
+        if (!items.length || items.length !== plan.items.length) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Every bill item must be an active product with a whole-number quantity between 1 and 999. Nothing was changed." };
+        if (plan.customer_id && !customerRows.some((row) => row.id === plan.customer_id)) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "That customer was not found. Nothing was changed." };
+        const taxRate = Math.min(100, Math.max(0, plan.tax_rate ?? 0));
+        const priced = await priceAgentBill(db, outlet.id, items, taxRate);
+        if (!priced.ok) return { kind: "error", proposal_id: null, intent: null, summary: "", error: priced.error };
+        const stockRowsForOutlet = stockRows.filter((row) => row.outletId === outlet.id);
+        for (const line of priced.lines) {
+          const stock = stockRowsForOutlet.find((row) => row.productId === line.productId);
+          if (!stock) return { kind: "error", proposal_id: null, intent: null, summary: "", error: `${line.productName}: stock is not configured for ${outlet.name}. Record opening stock first. Nothing was changed.` };
+          if (stock.currentQuantity < line.quantity) return { kind: "error", proposal_id: null, intent: null, summary: "", error: `Insufficient stock for ${line.productName} at ${outlet.name}. Available ${stock.currentQuantity}, requested ${line.quantity}. Nothing was changed.` };
+        }
+        const payment = plan.payment_method ?? "cash";
+        params = { outlet_id: outlet.id, customer_id: plan.customer_id, payment_method: payment, tax_rate: taxRate, items };
+        summary = [`Create a bill at ${outlet.name} (payment: ${payment}):`, ...priced.lines.map((line) => `${line.quantity} \xD7 ${line.productName} - ${inr(line.lineTotal)}`), `Subtotal ${inr(priced.subtotal)}`, ...priced.discount > 0 ? [`Offer discount -${inr(priced.discount)}`] : [], ...priced.tax > 0 ? [`Tax ${inr(priced.tax)}`] : [], `Total ${inr(priced.total)}`, "Stock will be reduced for each item when you confirm."].join("\n");
+      } else if (plan.intent === "record_return") {
+        const bill = plan.bill_number ? recentBills.find((row) => row.billNumber === plan.bill_number) ?? (await db.select().from(bills).where(eq(bills.billNumber, plan.bill_number)).limit(1))[0] : void 0;
+        if (!bill || bill.status !== "completed") return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Name the bill number of a completed bill for the return. Nothing was changed." };
+        const billItems2 = await db.select().from(billItems).where(eq(billItems.billId, bill.id));
+        const existingReturns = await db.select().from(returnRecords).where(eq(returnRecords.billId, bill.id));
+        const chosen = [];
+        const lines = [];
+        let refund = 0;
+        for (const requested of plan.items) {
+          const candidates = billItems2.filter((item2) => item2.productId === requested.product_id);
+          const item = candidates.find((candidate) => requested.quantity <= candidate.quantity - existingReturns.filter((row) => row.billItemId === candidate.id).reduce((sum, row) => sum + row.quantity, 0));
+          if (!item) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "A return item is not on that bill, or more than the returnable quantity was requested. Nothing was changed." };
+          chosen.push({ bill_item_id: item.id, quantity: requested.quantity });
+          refund = money2(refund + item.sellingPrice * requested.quantity);
+          lines.push(`${requested.quantity} \xD7 ${item.productNameSnapshot} - refund ${inr(item.sellingPrice * requested.quantity)}`);
+        }
+        if (!chosen.length) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Name at least one item to return. Nothing was changed." };
+        const reason = plan.reason && returnReasonSchema.options.includes(plan.reason) ? plan.reason : "Customer return";
+        const billOutlet = outletRows.find((row) => row.id === bill.outletId);
+        params = { bill_id: bill.id, bill_number: bill.billNumber ?? plan.bill_number, items: chosen, reason, restockable: plan.restockable };
+        summary = [`Record a return against bill ${bill.billNumber} (${billOutlet?.name ?? "outlet"}):`, ...lines, `Refund total ${inr(refund)}`, `Reason: ${reason}`, plan.restockable ? "Items will be restocked when you confirm." : "Items will NOT be restocked."].join("\n");
+      } else if (plan.intent === "adjust_stock") {
+        const product = plan.items[0] ? productById.get(plan.items[0].product_id) : void 0;
+        const change = plan.quantity_change;
+        if (!outlet || !product || change === null || change === 0 || !Number.isFinite(change)) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Name the outlet, the product and a non-zero quantity change. Nothing was changed." };
+        if (!plan.reason || plan.reason.trim().length < 3) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Give a short reason for the stock adjustment, for example a stock count correction. Nothing was changed." };
+        const stock = stockRows.find((row) => row.outletId === outlet.id && row.productId === product.id);
+        if (!stock) return { kind: "error", proposal_id: null, intent: null, summary: "", error: `Stock is not configured for ${product.name} at ${outlet.name}. Nothing was changed.` };
+        const next = stock.currentQuantity + change;
+        if (next < 0) return { kind: "error", proposal_id: null, intent: null, summary: "", error: `That change would make stock negative. Available ${stock.currentQuantity}. Nothing was changed.` };
+        params = { outlet_id: outlet.id, product_id: product.id, quantity_change: change, reason: plan.reason.trim() };
+        summary = [`Adjust stock at ${outlet.name}:`, `${product.name}: ${stock.currentQuantity} \u2192 ${next} (${change > 0 ? "+" : ""}${change})`, `Reason: ${plan.reason.trim()}`, "A stock adjustment movement will be written to the ledger when you confirm."].join("\n");
+      } else if (plan.intent === "record_wastage") {
+        const firstItem = plan.items[0];
+        const product = firstItem ? productById.get(firstItem.product_id) : void 0;
+        if (!outlet || !product || !firstItem || !(firstItem.quantity > 0)) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Name the outlet, the product and a positive wastage quantity. Nothing was changed." };
+        const reason = plan.reason && wasteReasonSchema.options.includes(plan.reason) ? plan.reason : "Other";
+        const stock = stockRows.find((row) => row.outletId === outlet.id && row.productId === product.id);
+        if (!stock) return { kind: "error", proposal_id: null, intent: null, summary: "", error: `Stock is not configured for ${product.name} at ${outlet.name}. Nothing was changed.` };
+        if (stock.currentQuantity < firstItem.quantity) return { kind: "error", proposal_id: null, intent: null, summary: "", error: `Wastage quantity exceeds available stock (${stock.currentQuantity}) at ${outlet.name}. Nothing was changed.` };
+        params = { outlet_id: outlet.id, product_id: product.id, quantity: firstItem.quantity, reason };
+        summary = [`Record wastage at ${outlet.name}:`, `${firstItem.quantity} \xD7 ${product.name} (${reason})`, `Wastage cost ${inr(money2(product.costPrice * firstItem.quantity))} at current cost price`, "Stock will be deducted when you confirm."].join("\n");
+      } else if (plan.intent === "save_outlet_costs") {
+        if (!outlet) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Name the outlet for the costs. Nothing was changed." };
+        const shifted = new Date(Date.now() + IST_OFFSET_MS);
+        const month = plan.period_month && plan.period_month >= 1 && plan.period_month <= 12 ? plan.period_month : shifted.getUTCMonth() + 1;
+        const year = plan.period_year && plan.period_year >= 2e3 && plan.period_year <= 2200 ? plan.period_year : shifted.getUTCFullYear();
+        const existing = costRows.find((row) => row.outletId === outlet.id && row.periodMonth === month && row.periodYear === year);
+        const finals = { rent: plan.rent ?? existing?.rent ?? 0, staff_cost: plan.staff_cost ?? existing?.staffCost ?? 0, utilities: plan.utilities ?? existing?.utilities ?? 0, other_costs: plan.other_costs ?? existing?.otherCosts ?? 0 };
+        if ([finals.rent, finals.staff_cost, finals.utilities, finals.other_costs].some((value) => !(value >= 0))) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "Costs cannot be negative. Nothing was changed." };
+        params = { outlet_id: outlet.id, period_month: month, period_year: year, ...finals };
+        const monthName = new Intl.DateTimeFormat("en-IN", { month: "long", year: "numeric" }).format(new Date(Date.UTC(year, month - 1, 1)));
+        const oldTotal = existing ? money2(existing.rent + existing.staffCost + existing.utilities + existing.otherCosts) : 0;
+        const newTotal = money2(finals.rent + finals.staff_cost + finals.utilities + finals.other_costs);
+        summary = [`Save monthly costs for ${outlet.name}, ${monthName}:`, `Rent: ${inr(existing?.rent ?? 0)} \u2192 ${inr(finals.rent)}`, `Staff cost: ${inr(existing?.staffCost ?? 0)} \u2192 ${inr(finals.staff_cost)}`, `Utilities: ${inr(existing?.utilities ?? 0)} \u2192 ${inr(finals.utilities)}`, `Other costs: ${inr(existing?.otherCosts ?? 0)} \u2192 ${inr(finals.other_costs)}`, `Total: ${inr(oldTotal)} \u2192 ${inr(newTotal)} per month`].join("\n");
+      }
+      if (!params) return { kind: "error", proposal_id: null, intent: null, summary: "", error: "The command could not be prepared. Nothing was changed." };
+      const proposalId = id("PROP");
+      const createdAt = /* @__PURE__ */ new Date();
+      await ctx.db().insert(agentProposals).values({ id: proposalId, ownerId: access.userId, intent: plan.intent, params: JSON.stringify(params), summary, status: "pending", createdAt, expiresAt: new Date(createdAt.getTime() + 10 * 6e4) });
+      return { kind: "proposal", proposal_id: proposalId, intent: plan.intent, summary };
+    }
+  }),
+  executeAgentWrite: defineAction({
+    description: "Owner only: executes a pending agent write proposal the owner has confirmed in chat, through the same data paths as the POS actions, and logs the write in the audit log as via the AI agent.",
+    privileged: [privileged.supabaseData, privileged.verifySupabaseUser, privileged.supabaseCheckout],
+    request: external_exports.object({ auth_token: external_exports.string().optional().default(""), proposal_id: external_exports.string().min(1) }),
+    response: external_exports.object({ ok: external_exports.boolean(), message: external_exports.string(), error: external_exports.string().optional() }),
+    async handler(ctx, args) {
+      let access;
+      try {
+        access = await getAccess(ctx, args.auth_token);
+      } catch {
+        return { ok: false, message: "", error: "Your session could not be verified - it may have expired. Sign out and sign in again, then confirm. Nothing was changed." };
+      }
+      if (access.role !== "owner") return { ok: false, message: "", error: "Only the owner can confirm agent writes." };
+      const local = ctx.db();
+      const proposal = (await local.select().from(agentProposals).where(eq(agentProposals.id, args.proposal_id)).limit(1))[0];
+      if (!proposal || proposal.ownerId !== access.userId) return { ok: false, message: "", error: "That proposal was not found." };
+      if (proposal.status !== "pending") return { ok: false, message: "", error: "That proposal was already handled." };
+      if (proposal.expiresAt.getTime() < Date.now()) return { ok: false, message: "", error: "That proposal expired. Give the command again so the figures are fresh." };
+      let params;
+      try {
+        params = JSON.parse(proposal.params);
+      } catch {
+        return { ok: false, message: "", error: "That proposal could not be read. Nothing was changed." };
+      }
+      let result;
+      if (proposal.intent === "create_bill") result = await execAgentBill(ctx, access, proposal.id, params);
+      else if (proposal.intent === "record_return") result = await execAgentReturn(ctx, access, proposal.id, params);
+      else if (proposal.intent === "adjust_stock") result = await execAgentAdjustStock(ctx, access, proposal.id, params);
+      else if (proposal.intent === "record_wastage") result = await execAgentWastage(ctx, access, proposal.id, params);
+      else if (proposal.intent === "save_outlet_costs") result = await execAgentCosts(ctx, access, proposal.id, params);
+      else return { ok: false, message: "", error: "Unknown proposal type. Nothing was changed." };
+      if (!result.ok) return { ok: false, message: "", error: result.error ?? "The change could not be completed. Nothing was saved." };
+      await local.update(agentProposals).set({ status: "executed" }).where(eq(agentProposals.id, proposal.id));
+      ctx.invalidateQueries();
+      return { ok: true, message: result.message };
+    }
+  }),
+  cancelAgentProposal: defineAction({
+    description: "Owner only: cancels a pending agent write proposal so it can never be executed.",
+    privileged: [privileged.verifySupabaseUser],
+    request: external_exports.object({ auth_token: external_exports.string().optional().default(""), proposal_id: external_exports.string().min(1) }),
+    response: external_exports.object({ ok: external_exports.boolean() }),
+    async handler(ctx, args) {
+      const access = await getAccess(ctx, args.auth_token);
+      if (access.role !== "owner") return { ok: false };
+      const local = ctx.db();
+      const proposal = (await local.select().from(agentProposals).where(eq(agentProposals.id, args.proposal_id)).limit(1))[0];
+      if (!proposal || proposal.ownerId !== access.userId || proposal.status !== "pending") return { ok: false };
+      await local.update(agentProposals).set({ status: "cancelled" }).where(eq(agentProposals.id, proposal.id));
+      return { ok: true };
+    }
+  }),
+  askOperationsAgent: defineAction({
+    description: "Answers a question about anything in RetailIQ - all outlets, sales, profit, inventory, customers, bills, demand, offers, alerts and anomalies - using only verified store data, with full read access across every outlet.",
+    privileged: [privileged.supabaseData, privileged.verifySupabaseUser],
+    request: external_exports.object({
+      auth_token: external_exports.string().optional().default(""),
+      message: external_exports.string().trim().min(1).max(500),
+      // History entries carry the agent's own previous answers, which the
+      // inference schema allows up to 4000 characters. Capping history text
+      // below that (it was 2000) made every follow-up question fail request
+      // validation once one long answer existed, so the chat showed "could
+      // not be reached" for every question after the first long answer.
+      history: external_exports.array(external_exports.object({ role: external_exports.enum(["user", "assistant"]), text: external_exports.string().max(4e3) })).max(12).default([]),
+      outlet_id: external_exports.string().nullable().default(null),
+      // The chat always sends both fields, using "" when no custom range is
+      // picked. The date pattern must therefore accept the empty string:
+      // requiring YYYY-MM-DD unconditionally rejected every agent question
+      // at request validation before the handler ever ran.
+      start_date: external_exports.string().regex(/^(\d{4}-\d{2}-\d{2})?$/).optional().default(""),
+      end_date: external_exports.string().regex(/^(\d{4}-\d{2}-\d{2})?$/).optional().default("")
+    }),
+    response: external_exports.object({
+      ok: external_exports.boolean(),
+      answer: external_exports.string(),
+      period_label: external_exports.string(),
+      scope_label: external_exports.string(),
+      freshness: external_exports.object({ last_bill_at: external_exports.string().nullable(), last_anomaly_scan: external_exports.string().nullable(), anomaly_status: external_exports.string(), last_forecast_at: external_exports.string().nullable() }),
+      tools_used: external_exports.array(external_exports.string()),
+      error: external_exports.string().optional()
+    }),
+    async handler(ctx, args) {
+      const now = /* @__PURE__ */ new Date();
+      const basePeriods = istPeriods(now);
+      const periods = { ...basePeriods, custom: basePeriods.today };
+      let customRange = null;
+      if (args.start_date && args.end_date) {
+        const startMs = Date.parse(`${args.start_date}T00:00:00+05:30`);
+        const endMs = Date.parse(`${args.end_date}T00:00:00+05:30`);
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs && endMs - startMs <= 92 * DAY_MS) customRange = { start: new Date(startMs), end: new Date(endMs + DAY_MS) };
+      }
+      if (customRange) periods.custom = customRange;
+      const periodKey = customRange ? "custom" : agentDetectPeriod(args.message);
+      const range = periods[periodKey] ?? periods.today;
+      const periodLabel = agentPeriodLabel(periodKey, range);
+      let access;
+      try {
+        access = await getAccess(ctx, args.auth_token);
+      } catch {
+        return { ok: false, answer: "", period_label: periodLabel, scope_label: "Session not verified", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "Your session could not be verified - it may have expired. Sign out and sign in again, then ask the agent. Your reports and records are unaffected." };
+      }
+      if (access.role === "cashier") return { ok: false, answer: "", period_label: periodLabel, scope_label: "Cashier accounts cannot use the agent", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "The Operations Agent needs a manager or owner account, because it reports profitability and cost figures. Ask a manager to run it, or use POS Billing and Orders for counter work." };
+      const db = supabaseDb(ctx, args.auth_token);
+      const toolsUsed = [];
+      const windowStart = new Date(Math.min(periods.this_month.start.getTime(), periods.last_30_days.start.getTime(), customRange?.start.getTime() ?? Number.POSITIVE_INFINITY));
+      const windowEnd = new Date(Math.max(periods.today.end.getTime(), customRange?.end.getTime() ?? 0));
+      const forecastHorizonEnd = new Date(now.getTime() + 48 * 36e5);
+      const agentData = await Promise.all([
+        db.select().from(outlets).where(eq(outlets.isActive, true)).orderBy(asc(outlets.name)),
+        db.select().from(bills).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
+        db.select({ bill: bills, item: billItems }).from(billItems).innerJoin(bills, eq(billItems.billId, bills.id)).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
+        db.select({ row: returnRecords, item: billItems }).from(returnRecords).innerJoin(billItems, eq(returnRecords.billItemId, billItems.id)),
+        db.select({ row: wastage, productName: products.name }).from(wastage).innerJoin(products, eq(wastage.productId, products.id)),
+        db.select().from(outletCosts),
+        db.select().from(products),
+        db.select({ stock: inventory, outletName: outlets.name, productName: products.name, costPrice: products.costPrice }).from(inventory).innerJoin(outlets, eq(inventory.outletId, outlets.id)).innerJoin(products, eq(inventory.productId, products.id)),
+        db.select().from(anomalyEvents).orderBy(desc(anomalyEvents.eventTimestamp)).limit(100),
+        db.select().from(intelligenceRuns).orderBy(desc(intelligenceRuns.startedAt)).limit(1),
+        db.select().from(forecastRuns).orderBy(desc(forecastRuns.trainedAt)).limit(1),
+        db.select().from(bills).orderBy(desc(bills.billTimestamp)).limit(25),
+        db.select().from(customers),
+        db.select().from(businessInsights).orderBy(desc(businessInsights.generatedAt)).limit(50),
+        db.select().from(offers),
+        db.select().from(demandForecasts).where(and(gte(demandForecasts.forecastTimestamp, now), lte(demandForecasts.forecastTimestamp, forecastHorizonEnd))),
+        db.select().from(staffPlans).where(and(gte(staffPlans.forecastTimestamp, now), lte(staffPlans.forecastTimestamp, forecastHorizonEnd))),
+        db.select().from(profiles),
+        db.select().from(userOutlets),
+        db.select().from(inventoryTransfers).where(eq(inventoryTransfers.status, "pending"))
+      ]).catch(() => null);
+      if (!agentData) return { ok: false, answer: "", period_label: periodLabel, scope_label: "Data unavailable", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "Your RetailIQ data could not be read just now - the database did not respond. Your records are safe. Wait a few seconds and ask again." };
+      const [outletRows, windowBills, saleRows, returnRowsJoined, wasteRows, costRows, productRows, stockRows, eventRows, intelRuns, forecastRuns2, latestBills, customerRows, insightRows, offerRows, upcomingForecasts, upcomingPlans, profileRows, assignmentRows, pendingTransfers] = agentData;
+      const allowed = new Set(outletRows.map((row) => row.id));
+      const focusId = null;
+      const scopeLabel = `Full access \xB7 all ${outletRows.length} outlets \xB7 signed in as ${access.role}`;
+      const bills2 = windowBills.filter((bill) => allowed.has(bill.outletId));
+      const returns = returnRowsJoined.map(({ row }) => row).filter((row) => allowed.has(row.outletId));
+      const productName = new Map(productRows.map((row) => [row.id, row.name]));
+      const outletName = new Map(outletRows.map((row) => [row.id, row.name]));
+      toolsUsed.push("get_sales_summary", "get_returns_summary");
+      const salesByPeriod = {
+        today: agentSalesSummary(bills2, returns, periods.today, focusId),
+        yesterday: agentSalesSummary(bills2, returns, periods.yesterday, focusId),
+        last_7_days: agentSalesSummary(bills2, returns, periods.last_7_days, focusId),
+        this_month: agentSalesSummary(bills2, returns, periods.this_month, focusId),
+        last_30_days: agentSalesSummary(bills2, returns, periods.last_30_days, focusId)
+      };
+      if (customRange) salesByPeriod.custom = agentSalesSummary(bills2, returns, customRange, focusId);
+      const inFocused = (value) => value >= range.start && value < range.end;
+      toolsUsed.push("get_top_products");
+      const productTotals = /* @__PURE__ */ new Map();
+      for (const { bill, item } of saleRows) {
+        if (!allowed.has(bill.outletId) || !inFocused(bill.billTimestamp) || focusId && bill.outletId !== focusId) continue;
+        const current = productTotals.get(item.productId) ?? { product_name: item.productNameSnapshot, units: 0, revenue: 0 };
+        current.units += item.quantity;
+        current.revenue = money2(current.revenue + item.lineTotal);
+        productTotals.set(item.productId, current);
+      }
+      const topProducts = [...productTotals.values()].sort((a, b) => b.revenue - a.revenue).slice(0, 8);
+      const returnedTotals = /* @__PURE__ */ new Map();
+      for (const { row } of returnRowsJoined) {
+        if (!allowed.has(row.outletId) || !inFocused(row.returnTimestamp) || focusId && row.outletId !== focusId) continue;
+        const current = returnedTotals.get(row.productId) ?? { product_name: productName.get(row.productId) ?? row.productId, units: 0, amount: 0 };
+        current.units += row.quantity;
+        current.amount = money2(current.amount + row.returnAmount);
+        returnedTotals.set(row.productId, current);
+      }
+      const topReturned = [...returnedTotals.values()].sort((a, b) => b.amount - a.amount).slice(0, 5);
+      toolsUsed.push("compare_outlets", "get_profitability_summary", "get_expense_summary");
+      const profitOutlets = outletRows;
+      const salesLines = saleRows.filter(({ bill }) => allowed.has(bill.outletId) && inFocused(bill.billTimestamp)).map(({ bill, item }) => ({ outletId: bill.outletId, productId: item.productId, productName: item.productNameSnapshot, categoryName: item.categoryNameSnapshot, quantity: item.quantity, sellingPrice: item.sellingPrice, costPrice: item.costPrice, revenue: item.lineTotal }));
+      const returnLines = returnRowsJoined.filter(({ row }) => allowed.has(row.outletId) && inFocused(row.returnTimestamp)).map(({ row, item }) => ({ outletId: row.outletId, productId: row.productId, quantity: row.quantity, amount: row.returnAmount, unitCost: item.costPrice }));
+      const wasteLines = wasteRows.filter(({ row }) => allowed.has(row.outletId) && inFocused(row.wastageTimestamp)).map(({ row, productName: productName2 }) => ({ outletId: row.outletId, productId: row.productId, productName: productName2, cost: row.wastageCost }));
+      const costLines = costRows.filter((row) => allowed.has(row.outletId)).flatMap((row) => {
+        const monthStart = new Date(Date.UTC(row.periodYear, row.periodMonth - 1, 1));
+        const monthEnd = new Date(Date.UTC(row.periodYear, row.periodMonth, 1) - 1);
+        const overlapStart = new Date(Math.max(range.start.getTime(), monthStart.getTime()));
+        const overlapEnd = new Date(Math.min(range.end.getTime() - 1, monthEnd.getTime()));
+        if (overlapStart > overlapEnd) return [];
+        const daysInMonth = new Date(Date.UTC(row.periodYear, row.periodMonth, 0)).getUTCDate();
+        const overlapDays = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / 864e5) + 1;
+        return [{ outletId: row.outletId, rent: row.rent, staffCost: row.staffCost, utilities: row.utilities, otherCosts: row.otherCosts, allocation: Math.min(1, overlapDays / daysInMonth) }];
+      });
+      const profitRows = calculateOutletProfitability(profitOutlets.map((row) => ({ id: row.id, name: row.name })), salesLines, returnLines, wasteLines, costLines);
+      const outletComparison = profitRows.map((row) => ({ outlet: row.outlet_name, gross_sales: row.gross_sales, returns: row.returns, net_sales: row.net_sales, gross_profit: row.gross_profit, gross_margin_percent: row.net_sales > 0 ? row.gross_margin : null, wastage: row.wastage, operating_costs: row.operating_costs, net_profit: row.net_profit, net_margin_percent: row.net_sales > 0 ? row.net_margin : null }));
+      const expenses = { rent: money2(profitRows.reduce((sum, row) => sum + row.rent, 0)), staff_cost: money2(profitRows.reduce((sum, row) => sum + row.staff_cost, 0)), utilities: money2(profitRows.reduce((sum, row) => sum + row.utilities, 0)), other_costs: money2(profitRows.reduce((sum, row) => sum + row.other_costs, 0)), total_operating_costs: money2(profitRows.reduce((sum, row) => sum + row.operating_costs, 0)), note: "Monthly outlet costs allocated pro-rata across the days of the period, the same method as the Profitability page." };
+      toolsUsed.push("get_sales_by_outlet", "get_sales_trends");
+      const salesByOutlet = {};
+      for (const key of Object.keys(salesByPeriod)) {
+        salesByOutlet[key] = outletRows.map((outlet) => ({ outlet: outlet.name, ...agentSalesSummary(bills2, returns, periods[key], outlet.id) }));
+      }
+      const trendStart = periods.last_30_days.start.getTime();
+      const dailyTrend = [];
+      for (let offset = 13; offset >= 0; offset--) {
+        const dayStart = new Date(periods.today.start.getTime() - offset * DAY_MS);
+        if (dayStart.getTime() < trendStart) continue;
+        const summary = agentSalesSummary(bills2, returns, { start: dayStart, end: new Date(dayStart.getTime() + DAY_MS) }, null);
+        dailyTrend.push({ date: istDateLabel(dayStart), net_sales: summary.net_sales, transactions: summary.transactions });
+      }
+      toolsUsed.push("get_category_sales", "get_payment_mix");
+      const categoryTotals = /* @__PURE__ */ new Map();
+      for (const { bill, item } of saleRows) {
+        if (!allowed.has(bill.outletId) || !inFocused(bill.billTimestamp)) continue;
+        const current = categoryTotals.get(item.categoryNameSnapshot) ?? { category: item.categoryNameSnapshot, units: 0, revenue: 0 };
+        current.units += item.quantity;
+        current.revenue = money2(current.revenue + item.lineTotal);
+        categoryTotals.set(item.categoryNameSnapshot, current);
+      }
+      const categorySales = [...categoryTotals.values()].sort((a, b) => b.revenue - a.revenue).slice(0, 8);
+      const paymentTotals = /* @__PURE__ */ new Map();
+      for (const bill of bills2) {
+        if (!inFocused(bill.billTimestamp)) continue;
+        const current = paymentTotals.get(bill.paymentMethod) ?? { method: bill.paymentMethod, transactions: 0, billed_total: 0 };
+        current.transactions += 1;
+        current.billed_total = money2(current.billed_total + bill.total);
+        paymentTotals.set(bill.paymentMethod, current);
+      }
+      const paymentMix = [...paymentTotals.values()].sort((a, b) => b.billed_total - a.billed_total);
+      toolsUsed.push("get_top_customers", "get_recent_bills");
+      const customerName = new Map(customerRows.map((row) => [row.id, row.name]));
+      const customerTotals = /* @__PURE__ */ new Map();
+      let walkInBills = 0;
+      for (const bill of bills2) {
+        if (!inFocused(bill.billTimestamp)) continue;
+        if (!bill.customerId) {
+          walkInBills += 1;
+          continue;
+        }
+        const current = customerTotals.get(bill.customerId) ?? { customer: customerName.get(bill.customerId) ?? "Unknown customer", bills: 0, spend: 0 };
+        current.bills += 1;
+        current.spend = money2(current.spend + bill.total);
+        customerTotals.set(bill.customerId, current);
+      }
+      const topCustomers = [...customerTotals.values()].sort((a, b) => b.spend - a.spend).slice(0, 6);
+      const recentBills = bills2.slice().sort((a, b) => b.billTimestamp.getTime() - a.billTimestamp.getTime()).slice(0, 10).map((bill) => ({ bill_number: bill.billNumber, outlet: outletName.get(bill.outletId) ?? bill.outletId, when: istHourLabel(bill.billTimestamp), total: bill.total, payment_method: bill.paymentMethod, customer: bill.customerId ? customerName.get(bill.customerId) ?? null : null }));
+      toolsUsed.push("get_wastage_details");
+      const wasteInPeriod = wasteRows.filter(({ row }) => allowed.has(row.outletId) && inFocused(row.wastageTimestamp));
+      const wasteByReason = /* @__PURE__ */ new Map();
+      const wasteByProduct = /* @__PURE__ */ new Map();
+      for (const { row, productName: pName } of wasteInPeriod) {
+        wasteByReason.set(row.reason, money2((wasteByReason.get(row.reason) ?? 0) + row.wastageCost));
+        const current = wasteByProduct.get(row.productId) ?? { product_name: pName, cost: 0 };
+        current.cost = money2(current.cost + row.wastageCost);
+        wasteByProduct.set(row.productId, current);
+      }
+      const wastageDetail = {
+        total_cost: money2(wasteInPeriod.reduce((sum, { row }) => sum + row.wastageCost, 0)),
+        by_reason: [...wasteByReason.entries()].map(([reason, cost]) => ({ reason, cost })).sort((a, b) => b.cost - a.cost),
+        top_products: [...wasteByProduct.values()].sort((a, b) => b.cost - a.cost).slice(0, 5)
+      };
+      const returnReasonTotals = /* @__PURE__ */ new Map();
+      for (const row of returns) {
+        if (!inFocused(row.returnTimestamp)) continue;
+        const current = returnReasonTotals.get(row.reason) ?? { reason: row.reason, count: 0, amount: 0 };
+        current.count += 1;
+        current.amount = money2(current.amount + row.returnAmount);
+        returnReasonTotals.set(row.reason, current);
+      }
+      const returnsByReason = [...returnReasonTotals.values()].sort((a, b) => b.amount - a.amount);
+      toolsUsed.push("get_demand_outlook");
+      const next24h = new Date(now.getTime() + 24 * 36e5);
+      const demandOutlook = outletRows.map((outlet) => {
+        const rows24 = upcomingForecasts.filter((row) => row.outletId === outlet.id && row.forecastTimestamp < next24h);
+        const peak = rows24.slice().sort((a, b) => b.predictedOrders - a.predictedOrders)[0];
+        const peakPlan = peak ? upcomingPlans.find((plan) => plan.outletId === outlet.id && plan.forecastTimestamp.getTime() === peak.forecastTimestamp.getTime()) : void 0;
+        return { outlet: outlet.name, predicted_orders_next_24h: rows24.length ? money2(rows24.reduce((sum, row) => sum + row.predictedOrders, 0)) : null, peak_hour: peak ? istHourLabel(peak.forecastTimestamp) : null, peak_predicted_orders: peak ? money2(peak.predictedOrders) : null, recommended_staff_at_peak: peakPlan?.recommendedStaff ?? null };
+      });
+      const demand = { forecast_model_version: forecastRuns2[0]?.modelVersion ?? null, outlook_next_24h: demandOutlook, note: "Predicted orders come from the stored demand forecasts; null means no forecast exists for that outlet in the next 24 hours." };
+      toolsUsed.push("get_business_alerts");
+      const businessAlerts = insightRows.filter((row) => row.status === "new" || row.status === "reviewing").slice(0, 10).map((row) => ({ title: row.title, severity: row.severity, outlet: row.outletId ? outletName.get(row.outletId) ?? row.outletId : "All outlets", type: row.insightType, description: row.description }));
+      toolsUsed.push("get_catalog_overview", "get_team_overview");
+      const todayIst = new Date(now.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+      const catalogOverview = {
+        active_products: productRows.filter((row) => row.isActive).length,
+        categories: new Set(productRows.map((row) => row.categoryId)).size,
+        active_offers: offerRows.filter((row) => row.isActive && row.startDate <= todayIst && row.endDate >= todayIst).map((row) => ({ name: row.name, offer_type: row.offerType, discount_value: row.discountValue, target_type: row.targetType, ends: row.endDate }))
+      };
+      const teamOverview = {
+        active_employees: profileRows.filter((row) => row.isActive).length,
+        by_role: { owner: profileRows.filter((row) => row.isActive && row.role === "owner").length, manager: profileRows.filter((row) => row.isActive && row.role === "manager").length, cashier: profileRows.filter((row) => row.isActive && row.role === "cashier").length },
+        staff_per_outlet: outletRows.map((outlet) => ({ outlet: outlet.name, assigned_staff: assignmentRows.filter((row) => row.outletId === outlet.id).length })),
+        pending_stock_transfers: pendingTransfers.filter((row) => allowed.has(row.fromOutletId) || allowed.has(row.toOutletId)).length
+      };
+      toolsUsed.push("get_inventory_status");
+      const stockItems = stockRows.filter(({ stock }) => allowed.has(stock.outletId) && (!focusId || stock.outletId === focusId)).map(({ stock, outletName: oName, productName: pName, costPrice }) => {
+        const effectiveReorder = stock.reorderPoint > 0 ? stock.reorderPoint : 15;
+        const effectiveMinimum = stock.minimumQuantity > 0 ? stock.minimumQuantity : Math.min(5, effectiveReorder);
+        return { product_name: pName, outlet_id: stock.outletId, outlet_name: oName, current_quantity: stock.currentQuantity, reorder_point: effectiveReorder, status: stockStatus(stock.currentQuantity, effectiveReorder, effectiveMinimum), stock_value: money2(stock.currentQuantity * costPrice) };
+      });
+      const severityRank = { out_of_stock: 0, critical: 1, low_stock: 2, healthy: 3 };
+      const inventoryByOutlet = outletRows.map((outlet) => {
+        const items = stockItems.filter((item) => item.outlet_id === outlet.id);
+        return { outlet: outlet.name, skus: items.length, low_stock: items.filter((item) => item.status === "low_stock").length, critical: items.filter((item) => item.status === "critical").length, out_of_stock: items.filter((item) => item.status === "out_of_stock").length, stock_value: money2(items.reduce((sum, item) => sum + item.stock_value, 0)) };
+      });
+      const inventory2 = {
+        total_skus: stockItems.length,
+        low_stock: stockItems.filter((item) => item.status === "low_stock").length,
+        critical: stockItems.filter((item) => item.status === "critical").length,
+        out_of_stock: stockItems.filter((item) => item.status === "out_of_stock").length,
+        total_stock_value: money2(stockItems.reduce((sum, item) => sum + item.stock_value, 0)),
+        by_outlet: inventoryByOutlet,
+        needs_attention: stockItems.filter((item) => item.status !== "healthy").sort((a, b) => severityRank[a.status] - severityRank[b.status] || a.current_quantity - b.current_quantity).slice(0, 12),
+        note: "RetailIQ does not track supplier purchase quantities, so the agent cannot suggest order quantities."
+      };
+      toolsUsed.push("get_anomaly_details");
+      const lastRun = intelRuns[0];
+      const anomalyStatus = lastRun?.status === "completed" ? "active" : lastRun?.status === "failed" ? "unavailable" : "waiting";
+      const unresolved = eventRows.filter((event) => allowed.has(event.outletId) && (event.investigationStatus === "new" || event.investigationStatus === "reviewing") && (!focusId || event.outletId === focusId));
+      const anomalies = {
+        model_status: anomalyStatus,
+        model_version: lastRun?.modelVersion ?? null,
+        last_scan_at: lastRun ? (lastRun.completedAt ?? lastRun.startedAt).toISOString() : null,
+        unresolved_count: unresolved.length,
+        events: unresolved.slice(0, 8).map((event) => ({ outlet: outletName.get(event.outletId) ?? event.outletId, type: event.anomalyType, severity: event.severity, score: event.anomalyScore, summary: event.summary, date: istDateLabel(event.eventTimestamp) })),
+        note: "An anomaly is an unusual observation from the Isolation Forest model, not proof of fraud."
+      };
+      toolsUsed.push("get_data_freshness");
+      const lastBill = latestBills.find((bill) => allowed.has(bill.outletId));
+      const lastForecast = forecastRuns2[0];
+      const freshness = {
+        last_bill_at: lastBill?.billTimestamp.toISOString() ?? null,
+        last_anomaly_scan: anomalies.last_scan_at,
+        anomaly_status: anomalyStatus,
+        last_forecast_at: lastForecast ? (lastForecast.generatedAt ?? lastForecast.trainedAt).toISOString() : null
+      };
+      const snapshot = {
+        scope: { access: "full", signed_in_role: access.role, outlets: outletRows.map((row) => ({ name: row.name, code: row.code, city: row.city })), scope_note: "Full access: figures cover every outlet listed here, not just one selected outlet. sales_by_outlet breaks sales down per outlet for every period; focused_period holds the detailed breakdown for the period the question is about." },
+        metric_definitions: {
+          sales_summary: "gross_sales is the sum of completed bill subtotals before discount and tax. billed_total is what those bills charged after discount and tax. net_sales is billed_total minus returns recorded in the same period. average_bill_value is billed_total divided by transactions, null when there were none.",
+          profitability: "In outlet_comparison, gross_sales is product revenue from bill items and net_sales is that revenue minus returns, the same definitions as the Profitability page. gross_profit subtracts product cost. net_profit also subtracts wastage and allocated operating costs. Margins are percentages of P&L net sales, null when net sales are zero."
+        },
+        sales_by_period: salesByPeriod,
+        sales_by_outlet: salesByOutlet,
+        daily_trend_last_14_days: dailyTrend,
+        focused_period: { label: periodLabel, sales: salesByPeriod[periodKey], top_products_by_revenue: topProducts, top_returned_products: topReturned, returns_by_reason: returnsByReason, category_sales: categorySales, payment_mix: paymentMix, top_customers: topCustomers, walk_in_bills_without_customer: walkInBills, wastage: wastageDetail, outlet_comparison: outletComparison, expenses },
+        recent_bills: recentBills,
+        inventory: inventory2,
+        demand,
+        business_alerts: businessAlerts,
+        catalog: catalogOverview,
+        team: teamOverview,
+        anomalies,
+        freshness: { ...freshness, generated_at: now.toISOString() }
+      };
+      const historyText = args.history.slice(-8).map((entry) => `${entry.role === "user" ? "User" : "Assistant"}: ${entry.text}`).join("\n");
+      const prompt = `${historyText ? `Conversation so far:
+${historyText}
+
+` : ""}DATA SNAPSHOT (JSON, the only source of figures):
+${JSON.stringify(snapshot)}
+
+Latest user question: ${args.message}`;
+      let answer;
+      try {
+        const result = await ctx.inference.complete(prompt, { system: AGENT_SYSTEM, schema: external_exports.object({ answer: external_exports.string().min(1).max(4e3) }), timeout_secs: 60 });
+        answer = result.answer;
+      } catch {
+        return { ok: false, answer: "", period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed, error: "The AI service is unavailable right now, so the agent cannot compose an answer. Your reports are unaffected: Command Center, Profitability, Inventory and Anomalies show the same figures." };
+      }
+      return { ok: true, answer, period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
+    }
+  })
 };
 
 // server/src/privileged.ts
@@ -19994,6 +20880,31 @@ var privileged2 = definePrivilegedContracts({
     }),
     response: external_exports.object({ results: external_exports.array(external_exports.array(external_exports.record(external_exports.string(), external_exports.unknown()))) }),
     timeoutMs: 12e4
+  },
+  scanOwnerAlerts: {
+    // Server-only scan for the scheduled owner-alert dispatcher. Uses the
+    // service-role key (never exposed to clients) to read only the rows the
+    // alert rules need. Returns configured:false when no service key is set,
+    // so the caller can report that honestly instead of pretending to scan.
+    request: external_exports.object({}),
+    response: external_exports.object({
+      configured: external_exports.boolean(),
+      outlets: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      anomalies: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      insights: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      stock: external_exports.array(external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()]))),
+      latest_run: external_exports.record(external_exports.string(), external_exports.union([external_exports.string(), external_exports.number(), external_exports.boolean(), external_exports.null()])).nullable()
+    }),
+    timeoutMs: 6e4
+  },
+  alertScanStatus: {
+    // Reports only whether the scheduled owner-alert scan has the server-only
+    // service key it needs to read Supabase without a signed-in user. Returns
+    // a boolean, never the key itself, so the app can tell the owner honestly
+    // whether background (app-closed) alerts can be sent at all.
+    request: external_exports.object({}),
+    response: external_exports.object({ configured: external_exports.boolean() }),
+    timeoutMs: 1e4
   }
 });
 var forecastResultSchema = privileged2.runDemandForecast.response;
@@ -20459,6 +21370,34 @@ var privilegedHandlers = definePrivilegedHandlers(privileged2, {
     const totals = reports.reduce((sum, row) => ({ rows_read: sum.rows_read + row.rows_read, inserted: sum.inserted + row.inserted, skipped_existing: sum.skipped_existing + row.skipped_existing, conflicts_kept_newer: sum.conflicts_kept_newer + row.conflicts_kept_newer, updated_from_managed: sum.updated_from_managed + row.updated_from_managed, excluded: sum.excluded + row.excluded }), { rows_read: 0, inserted: 0, skipped_existing: 0, conflicts_kept_newer: 0, updated_from_managed: 0, excluded: 0 });
     const failed = reports.filter((row) => row.error !== null).length;
     return { status: failed === 0 ? "completed" : failed === reports.length ? "failed" : "partial", started_at: startedAt.toISOString(), completed_at: (/* @__PURE__ */ new Date()).toISOString(), source: "Managed store snapshot", ...totals, tables: reports, error: failed ? `${failed} table${failed === 1 ? "" : "s"} could not be migrated. Review the per-table report, then safely run the migration again.` : "" };
+  },
+  async scanOwnerAlerts() {
+    const empty = { configured: false, outlets: [], anomalies: [], insights: [], stock: [], latest_run: null };
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? process.env.RETAILIQ_SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "";
+    const config2 = supabaseConfig();
+    if (!serviceKey || !config2.url) return empty;
+    const headers = { apikey: serviceKey, authorization: `Bearer ${serviceKey}` };
+    const get = async (path) => {
+      const response = await fetch(`${config2.url}/rest/v1/${path}`, { headers, signal: AbortSignal.timeout(2e4) });
+      if (!response.ok) throw new Error(`Supabase alert scan failed (HTTP ${response.status}).`);
+      return await response.json();
+    };
+    const [outlets2, anomalies, insights, stock, products2, runs] = await Promise.all([
+      get("outlets?select=id,name&is_active=eq.true"),
+      get("anomaly_events?select=id,outlet_id,event_timestamp,anomaly_type,severity,anomaly_score,summary,recommendation,investigation_status&investigation_status=in.(new,reviewing)&severity=in.(high_attention,elevated)&order=event_timestamp.desc&limit=50"),
+      get("business_insights?select=id,outlet_id,generated_at,insight_type,severity,title,description,status&status=in.(new,reviewing)&severity=in.(high_attention,elevated)&order=generated_at.desc&limit=50"),
+      get("inventory?select=outlet_id,product_id,current_quantity,minimum_quantity,reorder_point"),
+      get("products?select=id,name"),
+      get("intelligence_runs?select=id,status,started_at,model_version&order=started_at.desc&limit=1")
+    ]);
+    const productName = new Map(products2.map((row) => [String(row.id), String(row.name ?? row.id)]));
+    const outletName = new Map(outlets2.map((row) => [String(row.id), String(row.name ?? row.id)]));
+    const stockRows = stock.map((row) => ({ ...row, product_name: productName.get(String(row.product_id)) ?? String(row.product_id), outlet_name: outletName.get(String(row.outlet_id)) ?? String(row.outlet_id) }));
+    return { configured: true, outlets: outlets2, anomalies, insights, stock: stockRows, latest_run: runs[0] ?? null };
+  },
+  async alertScanStatus() {
+    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? process.env.RETAILIQ_SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "";
+    return { configured: Boolean(serviceKey && supabaseConfig().url) };
   },
   async supabaseData(args) {
     const config2 = supabaseConfig();

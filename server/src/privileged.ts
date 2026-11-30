@@ -247,6 +247,31 @@ export const privileged = definePrivilegedContracts({
     response:z.object({results:z.array(z.array(z.record(z.string(),z.unknown())))}),
     timeoutMs:120000,
   },
+  scanOwnerAlerts: {
+    // Server-only scan for the scheduled owner-alert dispatcher. Uses the
+    // service-role key (never exposed to clients) to read only the rows the
+    // alert rules need. Returns configured:false when no service key is set,
+    // so the caller can report that honestly instead of pretending to scan.
+    request: z.object({}),
+    response: z.object({
+      configured: z.boolean(),
+      outlets: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      anomalies: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      insights: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      stock: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      latest_run: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).nullable(),
+    }),
+    timeoutMs: 60000,
+  },
+  alertScanStatus: {
+    // Reports only whether the scheduled owner-alert scan has the server-only
+    // service key it needs to read Supabase without a signed-in user. Returns
+    // a boolean, never the key itself, so the app can tell the owner honestly
+    // whether background (app-closed) alerts can be sent at all.
+    request: z.object({}),
+    response: z.object({ configured: z.boolean() }),
+    timeoutMs: 10000,
+  },
 });
 
 type AnalysisRequest = z.infer<typeof privileged.runIsolationForest.request>;
@@ -673,6 +698,34 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     const totals=reports.reduce((sum,row)=>({rows_read:sum.rows_read+row.rows_read,inserted:sum.inserted+row.inserted,skipped_existing:sum.skipped_existing+row.skipped_existing,conflicts_kept_newer:sum.conflicts_kept_newer+row.conflicts_kept_newer,updated_from_managed:sum.updated_from_managed+row.updated_from_managed,excluded:sum.excluded+row.excluded}),{rows_read:0,inserted:0,skipped_existing:0,conflicts_kept_newer:0,updated_from_managed:0,excluded:0});
     const failed=reports.filter(row=>row.error!==null).length;
     return{status:failed===0?"completed" as const:failed===reports.length?"failed" as const:"partial" as const,started_at:startedAt.toISOString(),completed_at:new Date().toISOString(),source:"Managed store snapshot",...totals,tables:reports,error:failed?`${failed} table${failed===1?"":"s"} could not be migrated. Review the per-table report, then safely run the migration again.`:""};
+  },
+  async scanOwnerAlerts(){
+    const empty={configured:false,outlets:[],anomalies:[],insights:[],stock:[],latest_run:null};
+    const serviceKey=process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()??process.env.RETAILIQ_SUPABASE_SERVICE_ROLE_KEY?.trim()??"";
+    const config=supabaseConfig();
+    if(!serviceKey||!config.url)return empty;
+    const headers={apikey:serviceKey,authorization:`Bearer ${serviceKey}`};
+    const get=async(path:string)=>{
+      const response=await fetch(`${config.url}/rest/v1/${path}`,{headers,signal:AbortSignal.timeout(20000)});
+      if(!response.ok)throw new Error(`Supabase alert scan failed (HTTP ${response.status}).`);
+      return await response.json() as Array<Record<string,string|number|boolean|null>>;
+    };
+    const [outlets,anomalies,insights,stock,products,runs]=await Promise.all([
+      get("outlets?select=id,name&is_active=eq.true"),
+      get("anomaly_events?select=id,outlet_id,event_timestamp,anomaly_type,severity,anomaly_score,summary,recommendation,investigation_status&investigation_status=in.(new,reviewing)&severity=in.(high_attention,elevated)&order=event_timestamp.desc&limit=50"),
+      get("business_insights?select=id,outlet_id,generated_at,insight_type,severity,title,description,status&status=in.(new,reviewing)&severity=in.(high_attention,elevated)&order=generated_at.desc&limit=50"),
+      get("inventory?select=outlet_id,product_id,current_quantity,minimum_quantity,reorder_point"),
+      get("products?select=id,name"),
+      get("intelligence_runs?select=id,status,started_at,model_version&order=started_at.desc&limit=1"),
+    ]);
+    const productName=new Map(products.map(row=>[String(row.id),String(row.name??row.id)]));
+    const outletName=new Map(outlets.map(row=>[String(row.id),String(row.name??row.id)]));
+    const stockRows=stock.map(row=>({...row,product_name:productName.get(String(row.product_id))??String(row.product_id),outlet_name:outletName.get(String(row.outlet_id))??String(row.outlet_id)}));
+    return{configured:true,outlets,anomalies,insights,stock:stockRows,latest_run:runs[0]??null};
+  },
+  async alertScanStatus(){
+    const serviceKey=process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()??process.env.RETAILIQ_SUPABASE_SERVICE_ROLE_KEY?.trim()??"";
+    return{configured:Boolean(serviceKey&&supabaseConfig().url)};
   },
   async supabaseData(args){
     const config=supabaseConfig();

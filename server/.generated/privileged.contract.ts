@@ -179,4 +179,29 @@ export const privileged = definePrivilegedContracts({
     response:z.object({results:z.array(z.array(z.record(z.string(),z.unknown())))}),
     timeoutMs:120000,
   },
+  scanOwnerAlerts: {
+    // Server-only scan for the scheduled owner-alert dispatcher. Uses the
+    // service-role key (never exposed to clients) to read only the rows the
+    // alert rules need. Returns configured:false when no service key is set,
+    // so the caller can report that honestly instead of pretending to scan.
+    request: z.object({}),
+    response: z.object({
+      configured: z.boolean(),
+      outlets: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      anomalies: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      insights: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      stock: z.array(z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+      latest_run: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).nullable(),
+    }),
+    timeoutMs: 60000,
+  },
+  alertScanStatus: {
+    // Reports only whether the scheduled owner-alert scan has the server-only
+    // service key it needs to read Supabase without a signed-in user. Returns
+    // a boolean, never the key itself, so the app can tell the owner honestly
+    // whether background (app-closed) alerts can be sent at all.
+    request: z.object({}),
+    response: z.object({ configured: z.boolean() }),
+    timeoutMs: 10000,
+  },
 });

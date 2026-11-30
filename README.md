@@ -1,134 +1,151 @@
-# RetailIQ POS — Vercel deployment
+# RetailIQ
 
-This repository contains the complete RetailIQ React client, the Vercel server-action adapter, the Supabase-backed application services, database migration sources, product-image assets, and the optional Python ML service source.
+RetailIQ is a multi-outlet POS and operations intelligence application. Phase 7 adds authenticated identity, server-enforced roles and outlet scopes, immutable audit records, idempotent checkout protection, and production health probes without removing the Phase 1–6 POS, returns, wastage, profitability, anomaly, forecasting, staffing, or Command Center features.
 
-The deployed web app uses Supabase for authentication, data, Row Level Security, and product-image storage. No local SQLite business database is included in this package.
+## Authentication architecture
 
-## What is included
+RetailIQ uses Supabase Auth email/password as its only in-app identity source. The login and password-recovery screens call Supabase Auth directly, while every RetailIQ server action receives the active Supabase access token and verifies it against Supabase before reading the user's active profile, role, and outlet assignments. Muse viewer assertions are not used for identity or authorization.
 
-- `client/` — React + TypeScript application and owned product images
-- `server/vercel-entry.ts` — source for the same-origin Vercel Function used by the browser
-- `scripts/vercel-build.mjs` — builds the client and bundles the complete server handler into `api/actions.js`
-- `server/` — typed RetailIQ actions, authorization, reporting, billing, inventory, staffing, and Supabase data adapter
-- `supabase/` — go-live, Auth/RLS, and private product-image bucket SQL
-- `drizzle/` — the original forward migration history for reference
-- `ml-service/` — optional Python anomaly-detection and demand-forecast service
-- `vendor/space-sdk/` — the small action-contract/client runtime required to build this repository without private package-registry access
-- `vite.config.ts` and `vercel.json` — production build and Vercel configuration
-- `.env.example` — environment-variable template with empty values
+`supabase/phase7_auth_rls.sql` remains the PostgreSQL/Supabase security layer for production. It creates profiles, outlet assignments, immutable audit storage, Auth-to-profile provisioning, helper functions, and row-level policies for operational and intelligence tables. Apply it only after the Phase 1–6 PostgreSQL schema, and review names against the target project.
 
-Generated output, dependencies, logs, audits, local databases, and real `.env` files are intentionally excluded.
+## Authentication setup (Supabase target)
 
-## Required environment variables
+1. Create a Supabase project and run the existing Phase 1–6 schema migration.
+2. Apply `supabase/phase7_auth_rls.sql` in the Supabase SQL editor or migration pipeline.
+3. In **Authentication → Providers**, enable Email/Password.
+4. In **Authentication → URL Configuration**, set the production site URL and permitted redirect URLs for password recovery.
+5. Create the first user through the Supabase dashboard, then mark that profile as `role='owner'` and `is_active=true` using a trusted server/admin path.
+6. Use Supabase's normal `signInWithPassword`, `resetPasswordForEmail`, and `signOut` client flows. Do not build a second password table. Passwords stay with Supabase Auth.
+7. Pass the user's access token to the server for every request. Server reads should run in user context where RLS applies. Reserve the service role for tightly scoped server-only administration and audit writes.
 
-| Variable | Required | Purpose |
-|---|---|---|
-| `SUPABASE_URL` | Yes | Supabase project URL |
-| `SUPABASE_ANON_KEY` | Yes | Public anonymous client key; access remains restricted by Supabase RLS |
-| `SUPABASE_SERVICE_ROLE_KEY` | Optional | Server-only. Enables one-click employee invitation/provisioning |
-| `RETAILIQ_AUTH_REDIRECT_URL` | Recommended | Final Vercel URL with a trailing slash; needed for password recovery/invite callbacks |
-| `RETAILIQ_ML_SERVICE_URL` | Optional | Base URL of the separately deployed Python ML service |
-| `RETAILIQ_ML_SERVICE_TOKEN` | Optional | Bearer token for the external ML service |
-| `RETAILIQ_ANALYTICS_HEALTH_URL` | Optional | Independent analytics health endpoint |
-| `RETAILIQ_FORECAST_HEALTH_URL` | Optional | Independent forecast health endpoint |
+## Authentication configuration
 
-**Security:** never prefix `SUPABASE_SERVICE_ROLE_KEY` with `VITE_`, never commit it, and never expose it to browser code. The service-role key is unnecessary if employees are created in Supabase Dashboard and then linked in RetailIQ.
+Set `SUPABASE_URL` and `SUPABASE_ANON_KEY` in every environment. They are read by server actions at runtime; no Supabase URL or key is compiled into the source. Set `SUPABASE_SERVICE_ROLE_KEY` only on the server when owner-driven employee provisioning is required.
 
-## Deploy through GitHub and Vercel
+Password recovery and invitation links need a stable public app address. Until one exists, the sign-in screen keeps email/password login available and explains that recovery must be handled by an administrator in Supabase. When the app receives a public address, configure both sides with exactly the same root URL, including the trailing slash:
 
-### 1. Create the GitHub repository
+- Supabase Dashboard → **Authentication → URL Configuration → Redirect URLs**: `<PUBLIC_APP_URL>/`
+- Deployment configuration: `RETAILIQ_AUTH_REDIRECT_URL=<PUBLIC_APP_URL>/`
 
-1. Extract this zip.
-2. Create a new private repository in GitHub.
-3. From the extracted folder, run:
+For example, if the assigned address is `https://retailiq.example.com`, the exact redirect URL is `https://retailiq.example.com/`. The current private artifact panel has no public callback address, so no concrete host can be entered yet. Callback handling already accepts Supabase recovery and invite sessions at that root URL and opens the password-setup screen.
 
-```bash
-git init
-git add .
-git commit -m "Initial RetailIQ deployment"
-git branch -M main
-git remote add origin https://github.com/YOUR_ACCOUNT/YOUR_REPOSITORY.git
-git push -u origin main
-```
+Other server-only configuration:
 
-The included `.gitignore` prevents dependencies, build output, logs, local databases, and `.env` files from being committed.
+- `RETAILIQ_ML_SERVICE_URL`
+- `RETAILIQ_ML_SERVICE_TOKEN`
+- `RETAILIQ_ANALYTICS_HEALTH_URL`
+- `RETAILIQ_FORECAST_HEALTH_URL`
 
-### 2. Import into Vercel
+Never prefix the service-role key with `VITE_`; that would expose it to the browser bundle.
 
-1. Sign in to Vercel and choose **Add New → Project**.
-2. Import the GitHub repository.
-3. Leave **Root Directory** as the repository root.
-4. Vercel reads `vercel.json`; the build command is `npm run vercel-build` and the output directory is `dist`. This also emits the bundled `api/actions.js` function.
-5. In **Environment Variables**, add `SUPABASE_URL` and `SUPABASE_ANON_KEY` for Production, Preview, and Development as appropriate.
-6. Add `SUPABASE_SERVICE_ROLE_KEY` only if one-click employee provisioning is required.
-7. Add any optional RetailIQ service URLs/tokens you use.
-8. Click **Deploy**.
+## Roles and authorization
 
-### 3. Configure the final Auth callback URL
+| Capability | Owner | Manager | Cashier |
+|---|---:|---:|---:|
+| POS checkout, held bills, orders, customers | Yes | Assigned outlets | Assigned outlets |
+| Returns | Yes | Assigned outlets | Assigned outlets |
+| Wastage | Yes | Assigned outlets | No |
+| Profitability, anomalies, demand, staffing | Yes | Assigned outlets | No |
+| Operating costs | Yes | Read within assigned outlets | No |
+| User management, audit log, production health | Yes | No | No |
 
-After the first deployment, copy the final root URL, including the trailing slash. Example:
+Authorization is enforced in server actions from the authenticated identity. The UI removes inaccessible navigation as a convenience, not as the security boundary. Outlet-bearing operations reject records outside the profile's assignment. Production Supabase adds RLS as a second boundary.
 
-```text
-https://your-retailiq-project.vercel.app/
-```
+## Go-live cutover and one-click data migration
 
-1. Add that exact value to Vercel as `RETAILIQ_AUTH_REDIRECT_URL`.
-2. In Supabase Dashboard, open **Authentication → URL Configuration**.
-3. Set the production Site URL and add the same URL to Redirect URLs.
-4. Redeploy from Vercel so the new environment variable is active.
+Run `supabase/go_live_cutover.sql` once in **Supabase Dashboard → SQL Editor** before using the owner migration screen. The SQL adds the profile/staff-plan compatibility columns, installs the atomic `retailiq_complete_bill` checkout function, grants authenticated callers access to that function, and adds owner-only insert plus timestamp-safe update policies used by the cutover. It does not copy business data and it never creates a delete policy.
 
-### 4. Confirm Supabase production setup
+After the SQL succeeds, sign in as an active owner and open **Management → Data Migration → Migrate data to Supabase**. The app server reads the bundled managed-store snapshot and merges every RetailIQ business table: missing IDs are inserted, existing undated rows are skipped, and rows with `updated_at` keep whichever copy is newer. Retired demo records are excluded. The final per-table report shows rows read, inserted, skipped, conflicts resolved to the newer copy, exclusions, and any table requiring review. Re-running the action is safe and does not delete Supabase rows.
 
-The current RetailIQ data already lives in the selected Supabase project. For a different project, apply and review the SQL under `supabase/` in this order:
+The SQL Editor step cannot be performed by the in-app button because it installs database structure and RLS policy. Conversely, the SQL contains no business-row inserts, so it does not duplicate anything handled by the one-click migration.
 
-1. the application's base operational schema for that project;
-2. `supabase/phase7_auth_rls.sql`;
-3. `supabase/go_live_cutover.sql`;
-4. `supabase/product_images_storage.sql`.
+## Checkout safety
 
-In Supabase **Authentication → Providers → Email**:
+`completeBill` requires a UUID idempotency key. `bills.idempotency_key` is unique, preventing a retried request from creating a duplicate bill. The POS retains cart state until a successful response; transport or server failures show:
 
-- keep email/password sign-in enabled;
-- turn public sign-up off;
-- create the first owner in Supabase Authentication;
-- ensure the matching `profiles` row is active with `role = 'owner'`;
-- assign the owner to outlets through `user_outlets` if your policies require it.
+> Bill could not be confirmed. Your cart has been preserved.
 
-Do not rerun the old managed-store migration after deployment: this package deliberately excludes `app.db`, and the application's data migration was completed before packaging.
+Bill statuses remain `completed`, `held`, and `cancelled`. Cancellation is an update with an audit event. There is intentionally no authenticated delete policy for completed bill history.
 
-## Verify the deployment
+## Audit trail
 
-1. Open the Vercel URL and sign in as an active RetailIQ owner.
-2. Refresh the page and confirm the session remains active.
-3. Open POS and load products/outlets.
-4. Create a low-value test bill, then confirm it appears once in Orders and inventory movement history.
-5. Open **Management → Users & Employees** and confirm role/outlet assignments load.
-6. Open **Management → Reports** and preview/export a report.
-7. Upload a small JPG/PNG/WEBP product image after applying `product_images_storage.sql`.
-8. Test owner, manager, cashier, inactive, and unassigned accounts against the expected RLS restrictions.
+`audit_logs` records the authenticated user, optional outlet, action, entity, minimal metadata, and timestamp. Covered actions include bill creation/holding/cancellation, returns, wastage, operating cost changes, anomaly workflow changes, workforce settings, and user access changes. The owner-only Audit & Activity view supports date, outlet, action, and entity filters. Audit rows have no client update/delete path.
+
+## Health checks
+
+The owner Settings page calls `getSystemHealth` and displays:
+
+- Database: a real query against the active database.
+- Analytics: a timed HTTP probe only when `RETAILIQ_ANALYTICS_HEALTH_URL` is configured.
+- ML service: `RETAILIQ_ML_SERVICE_URL/health` when configured.
+- Forecast service: a timed HTTP probe only when `RETAILIQ_FORECAST_HEALTH_URL` is configured.
+
+Unconfigured services are reported as `not_configured`; they are never shown as healthy by assumption. Tokens stay server-side.
 
 ## Local development
 
-Requires Node.js 20 or newer.
+Install dependencies with the repository's package manager, configure environment variables through the supported secret mechanism, and use the Muse web-artifact build pipeline. Business data is stored in the configured Supabase Postgres project. Keep `server/src/schema.ts` aligned with the Supabase tables and apply forward-only SQL patches through the Supabase migration pipeline or SQL Editor.
 
-```bash
-cp .env.example .env.local
-npm install
-npm run dev
-```
+The Phase 4/5 Python service lives in `ml-service/`. Configure `RETAILIQ_ML_SERVICE_URL` for anomaly and forecast generation; otherwise the UI preserves existing results and reports the service as unavailable/waiting.
 
-Fill `.env.local` with the same Supabase values used in Vercel. Open the local URL printed by Vite. The browser talks to `/api/actions`; for a fully integrated local serverless-function test, use the Vercel CLI (`vercel dev`) rather than plain Vite.
+## Deployment checklist
 
-Before pushing changes:
+The downloadable Vercel source package builds its React client and bundles the complete server handler from `server/vercel-entry.ts` into `api/actions.js`; the deployed function does not depend on runtime-relative TypeScript imports or the `@space/privileged` path alias.
 
-```bash
-npm run typecheck
-npm run vercel-build
-```
+- [ ] HTTPS and production redirect URLs configured.
+- [ ] Email/password login and recovery tested in Supabase target.
+- [ ] First owner explicitly activated; no unintended active accounts.
+- [ ] RLS policies applied and verified with owner, manager, cashier, inactive, and unassigned test users.
+- [ ] Service-role key stored only in server secrets.
+- [ ] Checkout retry test confirms exactly one bill per idempotency key.
+- [ ] Failed checkout test confirms cart preservation and required error copy.
+- [ ] Completed bills cannot be deleted.
+- [ ] Audit rows are created for all sensitive mutations and cannot be edited by clients.
+- [ ] Each health status comes from a real probe and displays `not_configured` honestly.
+- [ ] ML and forecast service URLs, tokens, CORS, and timeouts verified.
+- [ ] Phone and desktop layouts verified in light and dark system themes.
 
-## Important runtime notes
+## Security notes
 
-- The app uses scoped auto-refresh for cross-device updates; it does not use Supabase Realtime push.
-- Anomaly detection and demand forecasting need `RETAILIQ_ML_SERVICE_URL` pointing to a separately hosted instance of `ml-service/`. Vercel does not run the bundled Python/scikit-learn service inside the Node function.
-- The server validates Supabase access tokens and enforces RetailIQ roles/outlet scope. Supabase RLS remains the final database security boundary.
-- Product images live in the private Supabase `product-images` bucket and are displayed through short-lived signed URLs.
+- Do not trust `role`, `outlet_id`, or price totals supplied by the browser.
+- Recompute totals from server-side product prices and validate outlet access before writes.
+- Keep service credentials out of logs, URLs, audit metadata, and client bundles.
+- Deactivate users instead of deleting identity history.
+- Treat audit metadata as operational data; do not include secrets or payment credentials.
+- Rotate leaked credentials immediately and review Supabase Auth/audit logs.
+
+Phase 8 inventory, reconciliation and scoped auto-refresh are included. Cross-device updates are polling-based auto-refresh rather than Supabase Realtime push.
+
+## Product image storage setup
+
+Product image uploads use the signed-in owner's Supabase access token through same-origin server actions. The browser never receives a service-role credential. Product records continue to use the existing `image_url` field; uploaded values store a private bucket path, and the server returns a short-lived signed display URL when catalog data is loaded.
+
+Run [`supabase/product_images_storage.sql`](supabase/product_images_storage.sql) once in the Supabase SQL Editor. It:
+
+- creates or secures the private `product-images` bucket;
+- enforces a 5 MB object limit and permits only JPEG, PNG, and WEBP;
+- allows active RetailIQ employees to read via signed URLs;
+- allows only an authenticated RetailIQ owner to upload into their own user-ID folder;
+- grants no update or delete policy, so product deactivation and image removal never delete historical image bytes.
+
+Dashboard alternative: create a **private** bucket named `product-images` under **Storage**, set the file-size limit to **5 MB**, allow `image/jpeg`, `image/png`, and `image/webp`, then apply the storage policies from that SQL file in the SQL Editor. Until this setup exists, the product form reports **“Image storage is not set up yet”** instead of failing the page.
+
+## Employee provisioning and public-signup lock
+
+RetailIQ exposes **sign in** and password recovery only; it does not expose a public sign-up UI. In the Supabase Dashboard, also enforce this at the provider layer:
+
+1. Open **Authentication → Providers → Email**.
+2. Turn **Allow new users to sign up** off.
+3. Keep email/password sign-in enabled for already provisioned employees.
+4. Apply `supabase/phase7_auth_rls.sql` in the SQL editor so profile, outlet-scope, inventory, staffing and audit policies are active.
+
+For one-step **Create & invite** from **Management → Users & Employees**, configure `SUPABASE_SERVICE_ROLE_KEY` (or `RETAILIQ_SUPABASE_SERVICE_ROLE_KEY`) on the application server only. Never expose that value to the browser. The server checks for an existing Auth identity by email, invites when needed, then writes the profile and outlet assignments with the returned Auth UUID.
+
+If the server key is not configured, use the safe dashboard fallback:
+
+1. In **Supabase Dashboard → Authentication → Users**, create or invite the employee with their work email.
+2. Configure the server-only service-role key.
+3. Return to **RetailIQ → Management → Users & Employees**, enter the same email, role and outlet scope, and choose **Create & invite**. RetailIQ finds the existing Auth user by email and links the returned UUID; it does not ask an admin to type a UUID.
+4. Verify the employee detail shows a unique read-only **Supabase User ID**.
+
+Deactivation is used instead of deletion so bills, returns, inventory movements and audit records retain their original identity references.

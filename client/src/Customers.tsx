@@ -2,6 +2,9 @@ import { useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Search, UserPlus, Users } from "lucide-react";
 import { api, type ApiResponse } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+const FIELDS = actionFields<typeof Actions>();
 
 type Customer = ApiResponse<typeof api, "getCatalog">["customers"][number];
 
@@ -47,9 +50,9 @@ export function CustomersView({ customers, onBillCustomer }: { customers: Custom
       {adding && (
         <section className="customers-add">
           <form className="customer-form" onSubmit={submit}>
-            <input name="name" aria-label="Customer name" placeholder="Customer name" required minLength={2} />
-            <input name="phone" aria-label="Customer phone" placeholder="10-digit phone" required pattern="[0-9]{10}" />
-            <input name="email" type="email" aria-label="Customer email" placeholder="Email (optional)" />
+            <input {...FIELDS.addCustomer.name} name="name" aria-label="Customer name" placeholder="Customer name" />
+            <input {...FIELDS.addCustomer.phone} name="phone" aria-label="Customer phone" placeholder="10-digit phone" pattern="[0-9]{10}" />
+            <input {...FIELDS.addCustomer.email} name="email" aria-label="Customer email" placeholder="Email (optional)" />
             <button type="submit" disabled={addCustomer.isPending}>{addCustomer.isPending ? "Saving…" : "Save customer"}</button>
           </form>
           {error && <div className="inline-error">{error}</div>}

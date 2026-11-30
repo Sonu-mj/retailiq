@@ -94,6 +94,7 @@ export function createDefineAction() {
             __brand: ACTION_BRAND,
             request: spec.request,
             response: spec.response,
+            ...(spec.description !== undefined ? { description: spec.description } : {}),
             ...(spec.privileged !== undefined ? { privileged: spec.privileged } : {}),
             handler: spec.handler,
         };

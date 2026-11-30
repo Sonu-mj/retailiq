@@ -1,8 +1,10 @@
 {
   "entry": "client/dist/index.html",
-  "managedCronJobs": [],
+  "managedCronJobs": [
+    "retailiq-owner-alert-scan"
+  ],
   "name": "RetailIQ POS",
-  "platformVersion": 22,
+  "platformVersion": 31,
   "runtime": "typescript",
   "slug": "retailiq-pos-2"
 }

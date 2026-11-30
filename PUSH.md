@@ -1,6 +1,8 @@
 # Push RetailIQ to GitHub
 
-This folder is a git repo with the Oct 20 fixes already committed on `main`.
+This folder is a git repo with the 30 Nov 2026 v9 sync already committed on
+`main` (outlet tab fix, AI Operations Agent, light-only monochrome UI,
+Command Center redesign, scroll / chat-page fix).
 GitHub sign-in only exists on your PC, so the push itself is one step there:
 
 1. Copy this `retailiq-git` folder to your PC.

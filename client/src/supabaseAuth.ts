@@ -19,7 +19,17 @@ function sessionFrom(data:TokenResult):StoredSession|null{
 }
 
 export function setAuthConfig(config:SupabaseAuthConfig){activeConfig=config.configured?config:null}
-export function getStoredSession():StoredSession|null{if(activeSession)return activeSession;try{const raw=safeLocalStorage.getItem(SESSION_KEY);if(!raw)return null;const value=JSON.parse(raw) as Partial<StoredSession>;if(typeof value.access_token!=="string"||typeof value.refresh_token!=="string"||typeof value.expires_at!=="number")return null;activeSession={access_token:value.access_token,refresh_token:value.refresh_token,expires_at:value.expires_at};return activeSession}catch{return null}}
+function parseSession(raw:string|null):StoredSession|null{try{if(!raw)return null;const value=JSON.parse(raw) as Partial<StoredSession>;if(typeof value.access_token!=="string"||typeof value.refresh_token!=="string"||typeof value.expires_at!=="number")return null;return{access_token:value.access_token,refresh_token:value.refresh_token,expires_at:value.expires_at}}catch{return null}}
+// The stored copy is the source of truth, not the in-memory one: when
+// RetailIQ is open in several tabs (or on several devices sharing a browser
+// profile), another tab may already have rotated the refresh token. Always
+// adopting the freshest stored session stops a stale tab from replaying an
+// old refresh token, which Supabase treats as token reuse and answers by
+// invalidating the session on every tab.
+export function getStoredSession():StoredSession|null{const stored=parseSession(safeLocalStorage.getItem(SESSION_KEY));if(stored){if(!activeSession||stored.refresh_token!==activeSession.refresh_token||stored.expires_at>=activeSession.expires_at)activeSession=stored;return activeSession}return activeSession}
+// Keep every open tab on the same session: adopt sign-ins and token
+// rotations from other tabs, and follow a sign-out that happens elsewhere.
+if(typeof window!=="undefined")window.addEventListener("storage",event=>{if(event.key!==SESSION_KEY)return;if(!event.newValue){activeSession=null;return}const next=parseSession(event.newValue);if(next)activeSession=next});
 export function getAccessToken(){return getStoredSession()?.access_token??""}
 export function clearStoredSession(){activeSession=null;safeLocalStorage.removeItem(SESSION_KEY)}
 function saveSession(session:StoredSession){activeSession=session;safeLocalStorage.setItem(SESSION_KEY,JSON.stringify(session));return session}
@@ -42,7 +52,12 @@ export async function refreshSession(config:SupabaseAuthConfig,force=false){
   if(refreshInFlight)return refreshInFlight;
   refreshInFlight=(async()=>{
     try{
-      const data=await authApi.refreshSupabaseSession({refresh_token:existing.refresh_token});
+      // Another tab may have rotated the token while this refresh was being
+      // set up; if the stored session is already fresh, adopt it instead of
+      // spending the (possibly already rotated) refresh token again.
+      const freshest=getStoredSession();
+      if(freshest&&freshest.refresh_token!==existing.refresh_token&&freshest.expires_at-Date.now()>60_000)return freshest;
+      const data=await authApi.refreshSupabaseSession({refresh_token:(freshest??existing).refresh_token});
       if(!data.ok){clearStoredSession();return null}
       const session=sessionFrom(data);
       if(!session){clearStoredSession();return null}

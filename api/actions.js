@@ -20165,7 +20165,8 @@ var Actions = {
 ${JSON.stringify(context)}
 
 Owner command: ${args.message}`, { system: AGENT_PLAN_SYSTEM, schema: agentPlanSchema, timeout_secs: 60 });
-      } catch {
+      } catch (error51) {
+        console.error("planAgentWrite inference failed", error51);
         return { kind: "error", proposal_id: null, intent: null, summary: "", error: "The AI service is unavailable right now, so the command could not be prepared. Nothing was changed." };
       }
       if (plan.intent === "none") {
@@ -20610,8 +20611,26 @@ Latest user question: ${args.message}`;
       try {
         const result = await ctx.inference.complete(prompt, { system: AGENT_SYSTEM, schema: external_exports.object({ answer: external_exports.string().min(1).max(4e3) }), timeout_secs: 60 });
         answer = result.answer;
-      } catch {
-        return { ok: false, answer: "", period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed, error: "The AI service is unavailable right now, so the agent cannot compose an answer. Your reports are unaffected: Command Center, Profitability, Inventory and Anomalies show the same figures." };
+      } catch (error51) {
+        console.error("askOperationsAgent inference failed, using snapshot fallback", error51);
+        const focusedSales = snapshot.focused_period.sales ?? snapshot.sales_by_period.today ?? { gross_sales: 0, discounts: 0, tax: 0, billed_total: 0, returns: 0, net_sales: 0, transactions: 0, average_bill_value: null };
+        const parts = [];
+        parts.push(`The AI writer is unavailable right now, so here is a straight summary of your figures for ${periodLabel}.`);
+        parts.push(`Sales: net sales ${inr(focusedSales.net_sales)} from ${focusedSales.transactions} bills (billed ${inr(focusedSales.billed_total)}${focusedSales.returns > 0 ? `, returns ${inr(focusedSales.returns)}` : ""}).`);
+        const topSellers = snapshot.focused_period.top_products_by_revenue.slice(0, 3);
+        if (topSellers.length) parts.push(`Top sellers: ${topSellers.map((product) => `${product.product_name} (${inr(product.revenue)})`).join(", ")}.`);
+        const attention = snapshot.inventory.needs_attention.slice(0, 3);
+        if (attention.length) parts.push(`Stock needs attention: ${attention.map((item) => `${item.product_name} at ${item.outlet_name}, ${item.current_quantity} left`).join("; ")}.`);
+        else if (snapshot.inventory.low_stock > 0 || snapshot.inventory.critical > 0 || snapshot.inventory.out_of_stock > 0) parts.push(`Stock: ${snapshot.inventory.low_stock} low, ${snapshot.inventory.critical} critical and ${snapshot.inventory.out_of_stock} out of stock.`);
+        if (snapshot.anomalies.unresolved_count > 0) {
+          const firstAnomaly = snapshot.anomalies.events[0];
+          parts.push(`Anomalies: ${snapshot.anomalies.unresolved_count} unresolved${firstAnomaly ? `, including ${firstAnomaly.summary} (${firstAnomaly.outlet})` : ""}.`);
+        } else parts.push("Anomalies: none unresolved.");
+        const outlook = snapshot.demand.outlook_next_24h.filter((entry) => entry.predicted_orders_next_24h !== null);
+        if (outlook.length) parts.push(`Demand in the next 24 hours: ${outlook.map((entry) => `${entry.outlet} about ${Math.round(entry.predicted_orders_next_24h ?? 0)} orders`).join(", ")}.`);
+        const alerts = snapshot.business_alerts.slice(0, 2);
+        if (alerts.length) parts.push(`Alerts: ${alerts.map((alert) => alert.title).join("; ")}.`);
+        return { ok: true, answer: parts.join("\n").slice(0, 1500), period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
       }
       return { ok: true, answer, period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
     }

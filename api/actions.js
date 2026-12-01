@@ -20363,28 +20363,35 @@ Owner command: ${args.message}`, { system: AGENT_PLAN_SYSTEM, schema: agentPlanS
       const windowStart = new Date(Math.min(periods.this_month.start.getTime(), periods.last_30_days.start.getTime(), customRange?.start.getTime() ?? Number.POSITIVE_INFINITY));
       const windowEnd = new Date(Math.max(periods.today.end.getTime(), customRange?.end.getTime() ?? 0));
       const forecastHorizonEnd = new Date(now.getTime() + 48 * 36e5);
-      const agentData = await Promise.all([
-        db.select().from(outlets).where(eq(outlets.isActive, true)).orderBy(asc(outlets.name)),
-        db.select().from(bills).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
-        db.select({ bill: bills, item: billItems }).from(billItems).innerJoin(bills, eq(billItems.billId, bills.id)).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
-        db.select({ row: returnRecords, item: billItems }).from(returnRecords).innerJoin(billItems, eq(returnRecords.billItemId, billItems.id)),
-        db.select({ row: wastage, productName: products.name }).from(wastage).innerJoin(products, eq(wastage.productId, products.id)),
-        db.select().from(outletCosts),
-        db.select().from(products),
-        db.select({ stock: inventory, outletName: outlets.name, productName: products.name, costPrice: products.costPrice }).from(inventory).innerJoin(outlets, eq(inventory.outletId, outlets.id)).innerJoin(products, eq(inventory.productId, products.id)),
-        db.select().from(anomalyEvents).orderBy(desc(anomalyEvents.eventTimestamp)).limit(100),
-        db.select().from(intelligenceRuns).orderBy(desc(intelligenceRuns.startedAt)).limit(1),
-        db.select().from(forecastRuns).orderBy(desc(forecastRuns.trainedAt)).limit(1),
-        db.select().from(bills).orderBy(desc(bills.billTimestamp)).limit(25),
-        db.select().from(customers),
-        db.select().from(businessInsights).orderBy(desc(businessInsights.generatedAt)).limit(50),
-        db.select().from(offers),
-        db.select().from(demandForecasts).where(and(gte(demandForecasts.forecastTimestamp, now), lte(demandForecasts.forecastTimestamp, forecastHorizonEnd))),
-        db.select().from(staffPlans).where(and(gte(staffPlans.forecastTimestamp, now), lte(staffPlans.forecastTimestamp, forecastHorizonEnd))),
-        db.select().from(profiles),
-        db.select().from(userOutlets),
-        db.select().from(inventoryTransfers).where(eq(inventoryTransfers.status, "pending"))
-      ]).catch(() => null);
+      const runSnapshotBatched = async (fns, size) => {
+        const out = [];
+        for (let k = 0; k < fns.length; k += size) {
+          out.push(...await Promise.all(fns.slice(k, k + size).map((fn) => fn())));
+        }
+        return out;
+      };
+      const agentData = await runSnapshotBatched([
+        () => db.select().from(outlets).where(eq(outlets.isActive, true)).orderBy(asc(outlets.name)),
+        () => db.select().from(bills).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
+        () => db.select({ bill: bills, item: billItems }).from(billItems).innerJoin(bills, eq(billItems.billId, bills.id)).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
+        () => db.select({ row: returnRecords, item: billItems }).from(returnRecords).innerJoin(billItems, eq(returnRecords.billItemId, billItems.id)),
+        () => db.select({ row: wastage, productName: products.name }).from(wastage).innerJoin(products, eq(wastage.productId, products.id)),
+        () => db.select().from(outletCosts),
+        () => db.select().from(products),
+        () => db.select({ stock: inventory, outletName: outlets.name, productName: products.name, costPrice: products.costPrice }).from(inventory).innerJoin(outlets, eq(inventory.outletId, outlets.id)).innerJoin(products, eq(inventory.productId, products.id)),
+        () => db.select().from(anomalyEvents).orderBy(desc(anomalyEvents.eventTimestamp)).limit(100),
+        () => db.select().from(intelligenceRuns).orderBy(desc(intelligenceRuns.startedAt)).limit(1),
+        () => db.select().from(forecastRuns).orderBy(desc(forecastRuns.trainedAt)).limit(1),
+        () => db.select().from(bills).orderBy(desc(bills.billTimestamp)).limit(25),
+        () => db.select().from(customers),
+        () => db.select().from(businessInsights).orderBy(desc(businessInsights.generatedAt)).limit(50),
+        () => db.select().from(offers),
+        () => db.select().from(demandForecasts).where(and(gte(demandForecasts.forecastTimestamp, now), lte(demandForecasts.forecastTimestamp, forecastHorizonEnd))),
+        () => db.select().from(staffPlans).where(and(gte(staffPlans.forecastTimestamp, now), lte(staffPlans.forecastTimestamp, forecastHorizonEnd))),
+        () => db.select().from(profiles),
+        () => db.select().from(userOutlets),
+        () => db.select().from(inventoryTransfers).where(eq(inventoryTransfers.status, "pending"))
+      ], 4).catch(() => null);
       if (!agentData) return { ok: false, answer: "", period_label: periodLabel, scope_label: "Data unavailable", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "Your RetailIQ data could not be read just now - the database did not respond. Your records are safe. Wait a few seconds and ask again." };
       const [outletRows, windowBills, saleRows, returnRowsJoined, wasteRows, costRows, productRows, stockRows, eventRows, intelRuns, forecastRuns2, latestBills, customerRows, insightRows, offerRows, upcomingForecasts, upcomingPlans, profileRows, assignmentRows, pendingTransfers] = agentData;
       const allowed = new Set(outletRows.map((row) => row.id));

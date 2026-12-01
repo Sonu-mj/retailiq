@@ -998,28 +998,39 @@ export const Actions = {
       // One guarded fetch for everything the snapshot needs: if the database
       // does not respond, the chat returns a clear data error below instead
       // of failing the whole action call.
-      const agentData = await Promise.all([
-        db.select().from(schema.outlets).where(eq(schema.outlets.isActive, true)).orderBy(asc(schema.outlets.name)),
-        db.select().from(schema.bills).where(and(eq(schema.bills.status, "completed"), gte(schema.bills.billTimestamp, windowStart), lte(schema.bills.billTimestamp, windowEnd))),
-        db.select({ bill: schema.bills, item: schema.billItems }).from(schema.billItems).innerJoin(schema.bills, eq(schema.billItems.billId, schema.bills.id)).where(and(eq(schema.bills.status, "completed"), gte(schema.bills.billTimestamp, windowStart), lte(schema.bills.billTimestamp, windowEnd))),
-        db.select({ row: schema.returnRecords, item: schema.billItems }).from(schema.returnRecords).innerJoin(schema.billItems, eq(schema.returnRecords.billItemId, schema.billItems.id)),
-        db.select({ row: schema.wastage, productName: schema.products.name }).from(schema.wastage).innerJoin(schema.products, eq(schema.wastage.productId, schema.products.id)),
-        db.select().from(schema.outletCosts),
-        db.select().from(schema.products),
-        db.select({ stock: schema.inventory, outletName: schema.outlets.name, productName: schema.products.name, costPrice: schema.products.costPrice }).from(schema.inventory).innerJoin(schema.outlets, eq(schema.inventory.outletId, schema.outlets.id)).innerJoin(schema.products, eq(schema.inventory.productId, schema.products.id)),
-        db.select().from(schema.anomalyEvents).orderBy(desc(schema.anomalyEvents.eventTimestamp)).limit(100),
-        db.select().from(schema.intelligenceRuns).orderBy(desc(schema.intelligenceRuns.startedAt)).limit(1),
-        db.select().from(schema.forecastRuns).orderBy(desc(schema.forecastRuns.trainedAt)).limit(1),
-        db.select().from(schema.bills).orderBy(desc(schema.bills.billTimestamp)).limit(25),
-        db.select().from(schema.customers),
-        db.select().from(schema.businessInsights).orderBy(desc(schema.businessInsights.generatedAt)).limit(50),
-        db.select().from(schema.offers),
-        db.select().from(schema.demandForecasts).where(and(gte(schema.demandForecasts.forecastTimestamp, now), lte(schema.demandForecasts.forecastTimestamp, forecastHorizonEnd))),
-        db.select().from(schema.staffPlans).where(and(gte(schema.staffPlans.forecastTimestamp, now), lte(schema.staffPlans.forecastTimestamp, forecastHorizonEnd))),
-        db.select().from(schema.profiles),
-        db.select().from(schema.userOutlets),
-        db.select().from(schema.inventoryTransfers).where(eq(schema.inventoryTransfers.status, "pending")),
-      ]).catch(() => null);
+      // The snapshot fires 20 reads. Firing them all at once bursts
+      // Supabase/PostgREST into HTTP 500s once the tables grew, so run
+      // them in small batches. The tuple type is preserved, so the
+      // destructuring below is unchanged.
+      const runSnapshotBatched = async <T extends Array<() => PromiseLike<unknown>>>(fns: [...T], size: number): Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }> => {
+        const out: unknown[] = [];
+        for (let k = 0; k < fns.length; k += size) {
+          out.push(...(await Promise.all(fns.slice(k, k + size).map((fn) => fn()))));
+        }
+        return out as { [K in keyof T]: Awaited<ReturnType<T[K]>> };
+      };
+      const agentData = await runSnapshotBatched([
+        () => db.select().from(schema.outlets).where(eq(schema.outlets.isActive, true)).orderBy(asc(schema.outlets.name)),
+        () => db.select().from(schema.bills).where(and(eq(schema.bills.status, "completed"), gte(schema.bills.billTimestamp, windowStart), lte(schema.bills.billTimestamp, windowEnd))),
+        () => db.select({ bill: schema.bills, item: schema.billItems }).from(schema.billItems).innerJoin(schema.bills, eq(schema.billItems.billId, schema.bills.id)).where(and(eq(schema.bills.status, "completed"), gte(schema.bills.billTimestamp, windowStart), lte(schema.bills.billTimestamp, windowEnd))),
+        () => db.select({ row: schema.returnRecords, item: schema.billItems }).from(schema.returnRecords).innerJoin(schema.billItems, eq(schema.returnRecords.billItemId, schema.billItems.id)),
+        () => db.select({ row: schema.wastage, productName: schema.products.name }).from(schema.wastage).innerJoin(schema.products, eq(schema.wastage.productId, schema.products.id)),
+        () => db.select().from(schema.outletCosts),
+        () => db.select().from(schema.products),
+        () => db.select({ stock: schema.inventory, outletName: schema.outlets.name, productName: schema.products.name, costPrice: schema.products.costPrice }).from(schema.inventory).innerJoin(schema.outlets, eq(schema.inventory.outletId, schema.outlets.id)).innerJoin(schema.products, eq(schema.inventory.productId, schema.products.id)),
+        () => db.select().from(schema.anomalyEvents).orderBy(desc(schema.anomalyEvents.eventTimestamp)).limit(100),
+        () => db.select().from(schema.intelligenceRuns).orderBy(desc(schema.intelligenceRuns.startedAt)).limit(1),
+        () => db.select().from(schema.forecastRuns).orderBy(desc(schema.forecastRuns.trainedAt)).limit(1),
+        () => db.select().from(schema.bills).orderBy(desc(schema.bills.billTimestamp)).limit(25),
+        () => db.select().from(schema.customers),
+        () => db.select().from(schema.businessInsights).orderBy(desc(schema.businessInsights.generatedAt)).limit(50),
+        () => db.select().from(schema.offers),
+        () => db.select().from(schema.demandForecasts).where(and(gte(schema.demandForecasts.forecastTimestamp, now), lte(schema.demandForecasts.forecastTimestamp, forecastHorizonEnd))),
+        () => db.select().from(schema.staffPlans).where(and(gte(schema.staffPlans.forecastTimestamp, now), lte(schema.staffPlans.forecastTimestamp, forecastHorizonEnd))),
+        () => db.select().from(schema.profiles),
+        () => db.select().from(schema.userOutlets),
+        () => db.select().from(schema.inventoryTransfers).where(eq(schema.inventoryTransfers.status, "pending")),
+      ], 4).catch(() => null);
       if (!agentData) return { ok: false, answer: "", period_label: periodLabel, scope_label: "Data unavailable", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "Your RetailIQ data could not be read just now - the database did not respond. Your records are safe. Wait a few seconds and ask again." };
       const [outletRows, windowBills, saleRows, returnRowsJoined, wasteRows, costRows, productRows, stockRows, eventRows, intelRuns, forecastRuns, latestBills, customerRows, insightRows, offerRows, upcomingForecasts, upcomingPlans, profileRows, assignmentRows, pendingTransfers] = agentData;
       const allowed = new Set(outletRows.map(row => row.id));

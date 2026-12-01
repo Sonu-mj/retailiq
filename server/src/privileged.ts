@@ -735,9 +735,24 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     const fetchRows=async(table:string)=>{
       const rows:Array<Record<string,unknown>>=[];
       for(let offset=0;;offset+=1000){
-        const response=await fetch(`${config.url}/rest/v1/${assertName(table)}?select=*`,{headers:{...headers,Range:`${offset}-${offset+999}`},signal:AbortSignal.timeout(30000)});
-        if(!response.ok)throw new Error(`Supabase read failed for ${table} (HTTP ${response.status}).`);
-        const page=await response.json() as Array<Record<string,unknown>>;rows.push(...page);if(page.length<1000)break;
+        // Parallel dashboard reads can briefly overwhelm the database and
+        // come back HTTP 500 even though the table and the query are fine,
+        // so retry a failed page a few times with a growing, jittered delay
+        // instead of failing the whole action on the first 500.
+        let page:Array<Record<string,unknown>>|null=null;
+        for(let attempt=0;attempt<4&&page===null;attempt++){
+          try{
+            const response=await fetch(`${config.url}/rest/v1/${assertName(table)}?select=*`,{headers:{...headers,Range:`${offset}-${offset+999}`},signal:AbortSignal.timeout(30000)});
+            if(response.ok){page=await response.json() as Array<Record<string,unknown>>;break;}
+            if(response.status<500||response.status>=600)throw new Error(`Supabase read failed for ${table} (HTTP ${response.status}).`);
+            if(attempt===3)throw new Error(`Supabase read failed for ${table} (HTTP ${response.status}).`);
+          }catch(error){
+            if(attempt===3)throw error;
+            if(error instanceof Error&&error.message.startsWith("Supabase read failed"))throw error;
+          }
+          await new Promise(resolve=>setTimeout(resolve,600*Math.pow(2.5,attempt)+Math.floor(Math.random()*400)));
+        }
+        rows.push(...(page??[]));if((page?.length??0)<1000)break;
       }
       return rows;
     };

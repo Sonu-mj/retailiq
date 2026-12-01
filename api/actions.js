@@ -21429,11 +21429,24 @@ var privilegedHandlers = definePrivilegedHandlers(privileged2, {
     const fetchRows = async (table) => {
       const rows = [];
       for (let offset = 0; ; offset += 1e3) {
-        const response = await fetch(`${config2.url}/rest/v1/${assertName(table)}?select=*`, { headers: { ...headers, Range: `${offset}-${offset + 999}` }, signal: AbortSignal.timeout(3e4) });
-        if (!response.ok) throw new Error(`Supabase read failed for ${table} (HTTP ${response.status}).`);
-        const page = await response.json();
-        rows.push(...page);
-        if (page.length < 1e3) break;
+        let page = null;
+        for (let attempt = 0; attempt < 4 && page === null; attempt++) {
+          try {
+            const response = await fetch(`${config2.url}/rest/v1/${assertName(table)}?select=*`, { headers: { ...headers, Range: `${offset}-${offset + 999}` }, signal: AbortSignal.timeout(3e4) });
+            if (response.ok) {
+              page = await response.json();
+              break;
+            }
+            if (response.status < 500 || response.status >= 600) throw new Error(`Supabase read failed for ${table} (HTTP ${response.status}).`);
+            if (attempt === 3) throw new Error(`Supabase read failed for ${table} (HTTP ${response.status}).`);
+          } catch (error51) {
+            if (attempt === 3) throw error51;
+            if (error51 instanceof Error && error51.message.startsWith("Supabase read failed")) throw error51;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 600 * Math.pow(2.5, attempt) + Math.floor(Math.random() * 400)));
+        }
+        rows.push(...page ?? []);
+        if ((page?.length ?? 0) < 1e3) break;
       }
       return rows;
     };

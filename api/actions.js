@@ -20360,8 +20360,6 @@ Owner command: ${args.message}`, { system: AGENT_PLAN_SYSTEM, schema: agentPlanS
       if (access.role === "cashier") return { ok: false, answer: "", period_label: periodLabel, scope_label: "Cashier accounts cannot use the agent", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "The Operations Agent needs a manager or owner account, because it reports profitability and cost figures. Ask a manager to run it, or use POS Billing and Orders for counter work." };
       const db = supabaseDb(ctx, args.auth_token);
       const toolsUsed = [];
-      const windowStart = new Date(Math.min(periods.this_month.start.getTime(), periods.last_30_days.start.getTime(), customRange?.start.getTime() ?? Number.POSITIVE_INFINITY));
-      const windowEnd = new Date(Math.max(periods.today.end.getTime(), customRange?.end.getTime() ?? 0));
       const forecastHorizonEnd = new Date(now.getTime() + 48 * 36e5);
       const runSnapshotBatched = async (fns, size) => {
         const out = [];
@@ -20372,8 +20370,8 @@ Owner command: ${args.message}`, { system: AGENT_PLAN_SYSTEM, schema: agentPlanS
       };
       const agentData = await runSnapshotBatched([
         () => db.select().from(outlets).where(eq(outlets.isActive, true)).orderBy(asc(outlets.name)),
-        () => db.select().from(bills).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
-        () => db.select({ bill: bills, item: billItems }).from(billItems).innerJoin(bills, eq(billItems.billId, bills.id)).where(and(eq(bills.status, "completed"), gte(bills.billTimestamp, windowStart), lte(bills.billTimestamp, windowEnd))),
+        () => db.select().from(bills).where(eq(bills.status, "completed")),
+        () => db.select({ bill: bills, item: billItems }).from(billItems).innerJoin(bills, eq(billItems.billId, bills.id)).where(eq(bills.status, "completed")),
         () => db.select({ row: returnRecords, item: billItems }).from(returnRecords).innerJoin(billItems, eq(returnRecords.billItemId, billItems.id)),
         () => db.select({ row: wastage, productName: products.name }).from(wastage).innerJoin(products, eq(wastage.productId, products.id)),
         () => db.select().from(outletCosts),

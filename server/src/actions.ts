@@ -992,8 +992,6 @@ export const Actions = {
       // employee's assigned outlets. It reads every outlet and record the
       // signed-in user's Supabase token can see (RLS stays the hard boundary),
       // so the owner can check all outlet things from one chat.
-      const windowStart = new Date(Math.min(periods.this_month.start.getTime(), periods.last_30_days.start.getTime(), customRange?.start.getTime() ?? Number.POSITIVE_INFINITY));
-      const windowEnd = new Date(Math.max(periods.today.end.getTime(), customRange?.end.getTime() ?? 0));
       const forecastHorizonEnd = new Date(now.getTime() + 48 * 3600_000);
       // One guarded fetch for everything the snapshot needs: if the database
       // does not respond, the chat returns a clear data error below instead
@@ -1011,8 +1009,8 @@ export const Actions = {
       };
       const agentData = await runSnapshotBatched([
         () => db.select().from(schema.outlets).where(eq(schema.outlets.isActive, true)).orderBy(asc(schema.outlets.name)),
-        () => db.select().from(schema.bills).where(and(eq(schema.bills.status, "completed"), gte(schema.bills.billTimestamp, windowStart), lte(schema.bills.billTimestamp, windowEnd))),
-        () => db.select({ bill: schema.bills, item: schema.billItems }).from(schema.billItems).innerJoin(schema.bills, eq(schema.billItems.billId, schema.bills.id)).where(and(eq(schema.bills.status, "completed"), gte(schema.bills.billTimestamp, windowStart), lte(schema.bills.billTimestamp, windowEnd))),
+        () => db.select().from(schema.bills).where(eq(schema.bills.status, "completed")),
+        () => db.select({ bill: schema.bills, item: schema.billItems }).from(schema.billItems).innerJoin(schema.bills, eq(schema.billItems.billId, schema.bills.id)).where(eq(schema.bills.status, "completed")),
         () => db.select({ row: schema.returnRecords, item: schema.billItems }).from(schema.returnRecords).innerJoin(schema.billItems, eq(schema.returnRecords.billItemId, schema.billItems.id)),
         () => db.select({ row: schema.wastage, productName: schema.products.name }).from(schema.wastage).innerJoin(schema.products, eq(schema.wastage.productId, schema.products.id)),
         () => db.select().from(schema.outletCosts),

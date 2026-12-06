@@ -20121,13 +20121,26 @@ var Actions = {
       for (const { event, outletName } of unresolved) {
         addInsight(event.outletId, "anomaly", event.severity, `${outletName}: ${event.summary}`, `An unresolved ${event.severity.replaceAll("_", " ")} model signal requires review.`, "anomaly", event.id);
       }
-      for (const candidate of candidates) {
-        try {
-          await db.insert(businessInsights).values(candidate).onConflictDoNothing({ target: businessInsights.dedupeKey });
-        } catch {
+      const candidateKeys = new Set(candidates.map((candidate) => candidate.dedupeKey));
+      try {
+        const existingInsights = await db.select().from(businessInsights).orderBy(desc(businessInsights.generatedAt)).limit(500);
+        for (const existing of existingInsights) {
+          const samePeriod = existing.dedupeKey.includes(`|${periodKey}|`) || existing.relatedEntityId === periodKey;
+          if (samePeriod && existing.outletId && scopedIds.has(existing.outletId) && !candidateKeys.has(existing.dedupeKey) && (existing.status === "new" || existing.status === "reviewing")) {
+            await db.update(businessInsights).set({ status: "resolved", updatedAt: now }).where(eq(businessInsights.id, existing.id));
+          }
         }
+        for (const candidate of candidates) {
+          const existing = existingInsights.find((row) => row.dedupeKey === candidate.dedupeKey);
+          if (existing) {
+            if (existing.status === "new" || existing.status === "reviewing") await db.update(businessInsights).set({ severity: candidate.severity, title: candidate.title, description: candidate.description, generatedAt: insightStamp, updatedAt: now }).where(eq(businessInsights.id, existing.id));
+          } else {
+            await db.insert(businessInsights).values(candidate).onConflictDoNothing({ target: businessInsights.dedupeKey });
+          }
+        }
+      } catch {
       }
-      const insightRows = (await db.select({ row: businessInsights, outletName: outlets.name }).from(businessInsights).leftJoin(outlets, eq(businessInsights.outletId, outlets.id)).orderBy(desc(businessInsights.generatedAt)).limit(100)).filter(({ row }) => row.generatedAt >= start && row.generatedAt <= end);
+      const insightRows = (await db.select({ row: businessInsights, outletName: outlets.name }).from(businessInsights).leftJoin(outlets, eq(businessInsights.outletId, outlets.id)).orderBy(desc(businessInsights.generatedAt)).limit(100)).filter(({ row }) => candidateKeys.has(row.dedupeKey));
       const outletData = profitRows.map((row) => {
         const f = activeForecasts.filter((item) => item.outletId === row.outlet_id);
         const peak2 = [...f].sort((a, b) => b.predictedOrders - a.predictedOrders)[0];

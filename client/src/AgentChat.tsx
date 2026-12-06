@@ -48,14 +48,14 @@ const intentLabels: Record<string, string> = {
 };
 
 const suggestions = [
-  "Compare all outlets this month",
-  "Which outlet needs attention today?",
-  "Show the sales trend for the last two weeks",
-  "What are today's sales in every outlet?",
-  "Who are our top customers this month?",
-  "What is the demand outlook for tomorrow?",
-  "Which products are wasting the most money?",
-  "Are there any anomaly alerts I should check?",
+  "Find all problems in my business today",
+  "Why is revenue high but profit low today?",
+  "Which outlet and product are dragging profit down?",
+  "Where is money leaking: discounts, returns or wastage?",
+  "Which stock is dead or overstocked?",
+  "Compare profit with the previous period",
+  "Check data quality and setup issues",
+  "What should I fix first to improve profit?",
 ];
 
 // Owner commands are routed to the confirm-first write flow when they clearly
@@ -188,7 +188,7 @@ export function AgentChat({ role, outlets }: { role: Role; outlets: Outlet[]; ou
       <div>
         <span className="agent-kicker">ASK RETAILIQ</span>
         <h1>Ask about any outlet, anything in your stores</h1>
-        <p>Answers and checks cover every outlet: sales and profit, inventory, returns, wastage, customers, recent bills, demand forecasts, offers, alerts and anomaly signals - not just the outlet in the top bar.{role === "owner" ? " Owners can also give commands (a bill, a return, a stock adjustment, wastage, monthly costs): you always see exactly what will change and nothing is saved until you tap Confirm. Every confirmed write goes into the audit log." : ""}</p>
+        <p>Full-backend checks cover every outlet: profit waterfall, product and category margins, costs, discounts, returns, wastage, hourly demand, stock cover, dead stock, movements, audit activity, data quality, forecasts, alerts and anomalies.{role === "owner" ? " Owners can also give commands (a bill, a return, a stock adjustment, wastage, monthly costs): you always see exactly what will change and nothing is saved until you tap Confirm. Every confirmed write goes into the audit log." : ""}</p>
       </div>
       <div className="agent-scope" title="Checks cover every outlet, not just the one selected in the top bar">
         <Store size={15} />
@@ -240,7 +240,7 @@ export function AgentChat({ role, outlets }: { role: Role; outlets: Outlet[]; ou
         {messages.length === 0 && <div className="agent-empty">
           <span><MessageSquare size={24} /></span>
           <strong>What do you want to check?</strong>
-          <p>Ask about any outlet: today's sales, outlet comparisons, profit, low stock, top customers, tomorrow's demand or anomaly alerts. Every answer states its period and how fresh the data is.</p>
+          <p>Ask like you would ask an analyst: find all problems, pinpoint why profit is low, check product margins, dead stock, leakage or data issues. Answers use verified RetailIQ data and state the period.</p>
           <div className="agent-suggestions">{suggestions.map(text => <button key={text} onClick={() => send(text)} disabled={busy}>{text}</button>)}</div>
         </div>}
         {messages.map((message, index) => <article key={index} className={`agent-message ${message.role}`}>

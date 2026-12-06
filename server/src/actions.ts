@@ -142,7 +142,7 @@ function agentSalesSummary(bills: AgentBillRow[], returns: AgentReturnRow[], ran
   return { gross_sales: gross, discounts, tax, billed_total: billedTotal, returns: returnAmount, net_sales: money(billedTotal - returnAmount), transactions: scoped.length, average_bill_value: scoped.length ? money(billedTotal / scoped.length) : null };
 }
 const AGENT_SYSTEM = [
-  "You are Muse, working inside RetailIQ as the owner's operations agent. You have full read access to the whole business in the DATA SNAPSHOT: every outlet, sales, profit and expenses, inventory, returns, wastage, customers, recent bills, demand forecasts, offers, business alerts, anomaly signals and the team. You behave like a capable analyst sitting inside the app: check whatever the user asks, across any outlet or period the snapshot covers, compare things, dig into reasons, and suggest the next thing worth checking.",
+  "You are Muse, working inside RetailIQ as the owner's operations agent. You have full read access to the whole business in the DATA SNAPSHOT: every outlet, sales, profit and expenses, inventory, returns, wastage, customers, recent bills, demand forecasts, offers, business alerts, anomaly signals and the team. You behave like the owner's sharp operations analyst sitting inside the app: check whatever the user asks across the full backend snapshot, pinpoint the exact outlet, product, category, hour, cost line, return, wastage, discount, stock or data-quality issue behind a problem, separate facts from inference, quantify impact, and give the next actions in priority order.",
   "Grounding rules, mandatory:",
   "1. Use ONLY the numbers in the DATA SNAPSHOT in the prompt. Never invent, estimate or guess a figure that is not in the snapshot. If the snapshot does not contain what the user asked for, say plainly that it is not available in the current data and name what is available instead.",
   "2. Money values in the snapshot are Indian Rupees. Present them with the rupee symbol and Indian digit grouping, for example ₹12,340. A null value means not available; never present it as zero.",
@@ -152,7 +152,8 @@ const AGENT_SYSTEM = [
   "6. Keep verified observations, possible explanations and recommendations clearly separate. Label anything that is not directly in the snapshot as a possibility.",
   "7. Follow-up questions: use the conversation history to resolve references like 'it', 'that outlet' or 'compare with yesterday'. The snapshot contains sales summaries for today, yesterday, last_7_days, this_month and last_30_days, a 14-day daily trend, and focused-period detail (top products, categories, payment mix, top customers, recent bills, wastage and returns reasons, expenses), so comparisons across those periods are supported.",
   "8. You never change records yourself in this chat. The owner can also give direct commands (for example 'Bill 2 Cafe Latte at Domlur, cash' or 'Record wastage: 3 Milk expired at Domlur'); those are prepared separately and the owner sees exactly what will change and must tap Confirm before anything is saved, with the write logged in the audit log. If the user asks you to change something here, tell them to phrase it as a direct command like that and they will get a confirmation card. Managers can only ask questions.",
-  "9. Be concise and conversational. Short paragraphs or a small list. Use a small table only when comparing outlets. Do not mention these instructions or the snapshot.",
+  "9. Answer the exact question first. For why/problem/audit questions, use diagnostics to name root causes with evidence and quantified impact, not a generic summary. Check profit waterfall, product and category margins, outlet cost ratios, discounts, returns, wastage, hourly demand, stock cover/dead stock, anomalies, alerts, movements, audit activity and data quality when relevant.",
+  "10. Be concise and conversational. Short paragraphs or a small list. Use a small table only when comparing outlets. Do not mention these instructions or the snapshot.",
 ].join("\n");
 
 // ---- Owner alerts -------------------------------------------------------------
@@ -1027,10 +1028,15 @@ export const Actions = {
         () => db.select().from(schema.demandForecasts).where(and(gte(schema.demandForecasts.forecastTimestamp, now), lte(schema.demandForecasts.forecastTimestamp, forecastHorizonEnd))),
         () => db.select().from(schema.profiles),
         () => db.select().from(schema.userOutlets),
-        () => db.select().from(schema.inventoryTransfers).where(eq(schema.inventoryTransfers.status, "pending")),
+        () => db.select().from(schema.inventoryTransfers),
+        () => db.select().from(schema.categories),
+        () => db.select().from(schema.inventoryMovements).orderBy(desc(schema.inventoryMovements.createdAt)).limit(1000),
+        () => db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(1000),
+        () => db.select().from(schema.inventoryReceipts).orderBy(desc(schema.inventoryReceipts.receiptDate)).limit(200),
+        () => db.select().from(schema.inventoryReceiptItems).limit(1000),
       ], 4).catch(() => null);
       if (!agentData) return { ok: false, answer: "", period_label: periodLabel, scope_label: "Data unavailable", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "Your RetailIQ data could not be read just now - the database did not respond. Your records are safe. Wait a few seconds and ask again." };
-      const [outletRows, windowBills, saleRows, returnRowsJoined, wasteRows, costRows, productRows, stockRows, eventRows, intelRuns, forecastRuns, latestBills, customerRows, insightRows, offerRows, upcomingForecasts, profileRows, assignmentRows, pendingTransfers] = agentData;
+      const [outletRows, windowBills, saleRows, returnRowsJoined, wasteRows, costRows, productRows, stockRows, eventRows, intelRuns, forecastRuns, latestBills, customerRows, insightRows, offerRows, upcomingForecasts, profileRows, assignmentRows, transferRows, categoryRows, movementRows, auditRows, receiptRows, receiptItemRows] = agentData;
       const allowed = new Set(outletRows.map(row => row.id));
       const focusId: string | null = null;
       const scopeLabel = `Full access · all ${outletRows.length} outlets · signed in as ${access.role}`;
@@ -1171,7 +1177,7 @@ export const Actions = {
         active_employees: profileRows.filter(row => row.isActive).length,
         by_role: { owner: profileRows.filter(row => row.isActive && row.role === "owner").length, manager: profileRows.filter(row => row.isActive && row.role === "manager").length, cashier: profileRows.filter(row => row.isActive && row.role === "cashier").length },
         staff_per_outlet: outletRows.map(outlet => ({ outlet: outlet.name, assigned_staff: assignmentRows.filter(row => row.outletId === outlet.id).length })),
-        pending_stock_transfers: pendingTransfers.filter(row => allowed.has(row.fromOutletId) || allowed.has(row.toOutletId)).length,
+        pending_stock_transfers: transferRows.filter(row => row.status === "pending" && (allowed.has(row.fromOutletId) || allowed.has(row.toOutletId))).length,
       };
       // Tool: get_inventory_status (same effective reorder/minimum rules as the Inventory page).
       toolsUsed.push("get_inventory_status");
@@ -1214,6 +1220,111 @@ export const Actions = {
         anomaly_status: anomalyStatus,
         last_forecast_at: lastForecast ? (lastForecast.generatedAt ?? lastForecast.trainedAt).toISOString() : null,
       };
+
+      // Full-backend diagnostics: derived from every operational table read
+      // above so the agent can pinpoint causes, not just report totals.
+      toolsUsed.push("get_product_profitability", "get_category_profitability", "get_hourly_performance", "get_discount_analysis", "get_stock_cover", "get_data_quality", "get_inventory_movements", "get_audit_activity", "compare_previous_period");
+      const productProfitMap = new Map<string, { product_name: string; category: string; units: number; revenue: number; cogs: number; returns: number; wastage: number }>();
+      const outletProductMap = new Map<string, { outlet: string; product_name: string; units: number; revenue: number; cogs: number; returns: number; wastage: number }>();
+      const categoryProfitMap = new Map<string, { category: string; units: number; revenue: number; cogs: number }>();
+      const productCategory = new Map(productRows.map(row => [row.id, categoryRows.find(category => category.id === row.categoryId)?.name ?? "Uncategorised"]));
+      for (const line of salesLines) {
+        const product = productProfitMap.get(line.productId) ?? { product_name: line.productName, category: line.categoryName, units: 0, revenue: 0, cogs: 0, returns: 0, wastage: 0 };
+        product.units += line.quantity; product.revenue = money(product.revenue + line.revenue); product.cogs = money(product.cogs + line.quantity * line.costPrice); productProfitMap.set(line.productId, product);
+        const key = `${line.outletId}:${line.productId}`;
+        const outletProduct = outletProductMap.get(key) ?? { outlet: outletName.get(line.outletId) ?? line.outletId, product_name: line.productName, units: 0, revenue: 0, cogs: 0, returns: 0, wastage: 0 };
+        outletProduct.units += line.quantity; outletProduct.revenue = money(outletProduct.revenue + line.revenue); outletProduct.cogs = money(outletProduct.cogs + line.quantity * line.costPrice); outletProductMap.set(key, outletProduct);
+        const category = categoryProfitMap.get(line.categoryName) ?? { category: line.categoryName, units: 0, revenue: 0, cogs: 0 };
+        category.units += line.quantity; category.revenue = money(category.revenue + line.revenue); category.cogs = money(category.cogs + line.quantity * line.costPrice); categoryProfitMap.set(line.categoryName, category);
+      }
+      for (const line of returnLines) {
+        const product = productProfitMap.get(line.productId) ?? { product_name: productName.get(line.productId) ?? line.productId, category: productCategory.get(line.productId) ?? "Uncategorised", units: 0, revenue: 0, cogs: 0, returns: 0, wastage: 0 };
+        product.returns = money(product.returns + line.amount); productProfitMap.set(line.productId, product);
+        const key = `${line.outletId}:${line.productId}`; const outletProduct = outletProductMap.get(key);
+        if (outletProduct) outletProduct.returns = money(outletProduct.returns + line.amount);
+      }
+      for (const line of wasteLines) {
+        const product = productProfitMap.get(line.productId) ?? { product_name: line.productName, category: productCategory.get(line.productId) ?? "Uncategorised", units: 0, revenue: 0, cogs: 0, returns: 0, wastage: 0 };
+        product.wastage = money(product.wastage + line.cost); productProfitMap.set(line.productId, product);
+        const key = `${line.outletId}:${line.productId}`; const outletProduct = outletProductMap.get(key);
+        if (outletProduct) outletProduct.wastage = money(outletProduct.wastage + line.cost);
+      }
+      const finishProfit = <T extends { revenue: number; cogs: number; returns: number; wastage: number }>(row: T) => {
+        const netRevenue = money(row.revenue - row.returns);
+        const grossProfit = money(netRevenue - row.cogs);
+        return { ...row, net_revenue: netRevenue, gross_profit: grossProfit, gross_margin_percent: netRevenue > 0 ? money(grossProfit / netRevenue * 100) : null, contribution_after_wastage: money(grossProfit - row.wastage) };
+      };
+      const productProfitability = [...productProfitMap.values()].map(finishProfit).sort((a, b) => b.revenue - a.revenue);
+      const outletProductProfitability = [...outletProductMap.values()].map(finishProfit).sort((a, b) => a.contribution_after_wastage - b.contribution_after_wastage);
+      const categoryProfitability = [...categoryProfitMap.values()].map(row => { const grossProfit = money(row.revenue - row.cogs); return { ...row, gross_profit: grossProfit, gross_margin_percent: row.revenue > 0 ? money(grossProfit / row.revenue * 100) : null }; }).sort((a, b) => b.revenue - a.revenue);
+      const focusedBills = bills.filter(bill => inFocused(bill.billTimestamp));
+      const hourlyMap = new Map<number, { hour_ist: number; bills: number; billed_total: number; discounts: number }>();
+      for (const bill of focusedBills) {
+        const hour = new Date(bill.billTimestamp.getTime() + IST_OFFSET_MS).getUTCHours();
+        const row = hourlyMap.get(hour) ?? { hour_ist: hour, bills: 0, billed_total: 0, discounts: 0 };
+        row.bills += 1; row.billed_total = money(row.billed_total + bill.total); row.discounts = money(row.discounts + bill.discount); hourlyMap.set(hour, row);
+      }
+      const hourlyPerformance = [...hourlyMap.values()].sort((a, b) => a.hour_ist - b.hour_ist);
+      const discountBills = focusedBills.filter(bill => bill.discount > 0);
+      const discountByOutlet = outletRows.map(outlet => { const rows = focusedBills.filter(bill => bill.outletId === outlet.id); const subtotal = money(rows.reduce((sum, bill) => sum + bill.subtotal, 0)); const discount = money(rows.reduce((sum, bill) => sum + bill.discount, 0)); return { outlet: outlet.name, bills: rows.length, discounted_bills: rows.filter(bill => bill.discount > 0).length, subtotal, discount, discount_rate_percent: subtotal > 0 ? money(discount / subtotal * 100) : null }; });
+      const durationMs = Math.max(DAY_MS, range.end.getTime() - range.start.getTime());
+      const previousRange = { start: new Date(range.start.getTime() - durationMs), end: range.start };
+      const inPrevious = (value: Date) => value >= previousRange.start && value < previousRange.end;
+      const previousSalesLines: SaleLine[] = saleRows.filter(({ bill }) => allowed.has(bill.outletId) && inPrevious(bill.billTimestamp)).map(({ bill, item }) => ({ outletId: bill.outletId, productId: item.productId, productName: item.productNameSnapshot, categoryName: item.categoryNameSnapshot, quantity: item.quantity, sellingPrice: item.sellingPrice, costPrice: item.costPrice, revenue: item.lineTotal }));
+      const previousReturnLines: ReturnLine[] = returnRowsJoined.filter(({ row }) => allowed.has(row.outletId) && inPrevious(row.returnTimestamp)).map(({ row, item }) => ({ outletId: row.outletId, productId: row.productId, quantity: row.quantity, amount: row.returnAmount, unitCost: item.costPrice }));
+      const previousWasteLines: WasteLine[] = wasteRows.filter(({ row }) => allowed.has(row.outletId) && inPrevious(row.wastageTimestamp)).map(({ row, productName }) => ({ outletId: row.outletId, productId: row.productId, productName, cost: row.wastageCost }));
+      const previousCostLines: CostLine[] = costRows.filter(row => allowed.has(row.outletId)).flatMap(row => { const monthStart = new Date(Date.UTC(row.periodYear, row.periodMonth - 1, 1)); const monthEnd = new Date(Date.UTC(row.periodYear, row.periodMonth, 1) - 1); const overlapStart = new Date(Math.max(previousRange.start.getTime(), monthStart.getTime())); const overlapEnd = new Date(Math.min(previousRange.end.getTime() - 1, monthEnd.getTime())); if (overlapStart > overlapEnd) return []; const daysInMonth = new Date(Date.UTC(row.periodYear, row.periodMonth, 0)).getUTCDate(); const overlapDays = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / 86400000) + 1; return [{ outletId: row.outletId, rent: row.rent, staffCost: row.staffCost, utilities: row.utilities, otherCosts: row.otherCosts, allocation: Math.min(1, overlapDays / daysInMonth) }]; });
+      const previousProfitRows = calculateOutletProfitability(profitOutlets.map(row => ({ id: row.id, name: row.name })), previousSalesLines, previousReturnLines, previousWasteLines, previousCostLines);
+      const sumProfit = (rows: typeof profitRows) => ({ gross_sales: money(rows.reduce((sum, row) => sum + row.gross_sales, 0)), returns: money(rows.reduce((sum, row) => sum + row.returns, 0)), net_sales: money(rows.reduce((sum, row) => sum + row.net_sales, 0)), cogs: money(rows.reduce((sum, row) => sum + row.cogs, 0)), gross_profit: money(rows.reduce((sum, row) => sum + row.gross_profit, 0)), wastage: money(rows.reduce((sum, row) => sum + row.wastage, 0)), operating_costs: money(rows.reduce((sum, row) => sum + row.operating_costs, 0)), net_profit: money(rows.reduce((sum, row) => sum + row.net_profit, 0)) });
+      const currentProfitTotal = sumProfit(profitRows); const previousProfitTotal = sumProfit(previousProfitRows);
+      const last30Start = new Date(now.getTime() - 30 * DAY_MS);
+      const unitsLast30 = new Map<string, number>();
+      for (const { bill, item } of saleRows) { if (!allowed.has(bill.outletId) || bill.billTimestamp < last30Start) continue; const key = `${bill.outletId}:${item.productId}`; unitsLast30.set(key, (unitsLast30.get(key) ?? 0) + item.quantity); }
+      const stockCover = stockRows.filter(({ stock }) => allowed.has(stock.outletId)).map(({ stock, outletName: oName, productName: pName, costPrice }) => { const sold30 = unitsLast30.get(`${stock.outletId}:${stock.productId}`) ?? 0; const daily = sold30 / 30; return { outlet: oName, product_name: pName, current_quantity: stock.currentQuantity, units_sold_last_30_days: sold30, stock_value: money(stock.currentQuantity * costPrice), cover_days: daily > 0 ? money(stock.currentQuantity / daily) : null }; });
+      const deadStock = stockCover.filter(row => row.units_sold_last_30_days === 0 && row.current_quantity > 0).sort((a, b) => b.stock_value - a.stock_value);
+      const overstock = stockCover.filter(row => row.cover_days !== null && row.cover_days > 60).sort((a, b) => (b.cover_days ?? 0) - (a.cover_days ?? 0));
+      const movementInPeriod = movementRows.filter(row => allowed.has(row.outletId) && inFocused(row.createdAt));
+      const movementByType = [...movementInPeriod.reduce((map, row) => { const current = map.get(row.movementType) ?? { movement_type: row.movementType, count: 0, quantity: 0, value: 0 }; current.count += 1; current.quantity = money(current.quantity + row.quantity); current.value = money(current.value + Math.abs(row.quantity) * (row.unitCost ?? 0)); map.set(row.movementType, current); return map; }, new Map<string, { movement_type: string; count: number; quantity: number; value: number }>()).values()];
+      const auditInPeriod = auditRows.filter(row => (!row.outletId || allowed.has(row.outletId)) && inFocused(row.createdAt));
+      const auditByAction = [...auditInPeriod.reduce((map, row) => { map.set(row.action, (map.get(row.action) ?? 0) + 1); return map; }, new Map<string, number>()).entries()].map(([action, count]) => ({ action, count })).sort((a, b) => b.count - a.count);
+      const profileName = new Map(profileRows.map(row => [row.id, row.fullName || row.email]));
+      const receiptInPeriod = receiptRows.filter(row => allowed.has(row.outletId) && inFocused(row.receiptDate));
+      const receiptIds = new Set(receiptInPeriod.map(row => row.id));
+      const receiptValue = money(receiptItemRows.filter(row => receiptIds.has(row.receiptId)).reduce((sum, row) => sum + row.quantity * row.unitCost, 0));
+      const currentMonth = new Date(now.getTime() + IST_OFFSET_MS);
+      const missingCurrentCosts = outletRows.filter(outlet => !costRows.some(row => row.outletId === outlet.id && row.periodMonth === currentMonth.getUTCMonth() + 1 && row.periodYear === currentMonth.getUTCFullYear())).map(outlet => outlet.name);
+      const stockedProductKeys = new Set(stockRows.map(({ stock }) => `${stock.outletId}:${stock.productId}`));
+      const missingStockRows = outletRows.flatMap(outlet => productRows.filter(product => product.isActive && !stockedProductKeys.has(`${outlet.id}:${product.id}`)).map(product => ({ outlet: outlet.name, product_name: product.name })));
+      const billNumbers = new Map<string, number>(); for (const bill of bills) if (bill.billNumber) billNumbers.set(bill.billNumber, (billNumbers.get(bill.billNumber) ?? 0) + 1);
+      const diagnostics = {
+        product_profitability: productProfitability,
+        weakest_products: [...productProfitability].sort((a, b) => a.contribution_after_wastage - b.contribution_after_wastage).slice(0, 8),
+        high_revenue_low_margin_products: productProfitability.filter(row => row.net_revenue > 0).sort((a, b) => (a.gross_margin_percent ?? 999) - (b.gross_margin_percent ?? 999)).slice(0, 8),
+        weakest_outlet_products: outletProductProfitability.slice(0, 10),
+        category_profitability: categoryProfitability,
+        hourly_performance: hourlyPerformance,
+        peak_hour: hourlyPerformance.length ? [...hourlyPerformance].sort((a, b) => b.billed_total - a.billed_total)[0] ?? null : null,
+        quietest_trading_hour: hourlyPerformance.length ? [...hourlyPerformance].sort((a, b) => a.billed_total - b.billed_total)[0] ?? null : null,
+        discounts: { discounted_bills: discountBills.length, total_bills: focusedBills.length, discount_amount: money(discountBills.reduce((sum, bill) => sum + bill.discount, 0)), subtotal: money(focusedBills.reduce((sum, bill) => sum + bill.subtotal, 0)), by_outlet: discountByOutlet },
+        previous_period: { current: currentProfitTotal, previous: previousProfitTotal, change: { net_sales: money(currentProfitTotal.net_sales - previousProfitTotal.net_sales), cogs: money(currentProfitTotal.cogs - previousProfitTotal.cogs), gross_profit: money(currentProfitTotal.gross_profit - previousProfitTotal.gross_profit), returns: money(currentProfitTotal.returns - previousProfitTotal.returns), wastage: money(currentProfitTotal.wastage - previousProfitTotal.wastage), operating_costs: money(currentProfitTotal.operating_costs - previousProfitTotal.operating_costs), net_profit: money(currentProfitTotal.net_profit - previousProfitTotal.net_profit) } },
+        stock_cover: { dead_stock: deadStock.slice(0, 12), dead_stock_value: money(deadStock.reduce((sum, row) => sum + row.stock_value, 0)), overstock: overstock.slice(0, 12), overstock_value: money(overstock.reduce((sum, row) => sum + row.stock_value, 0)) },
+        inventory_movements: { by_type: movementByType, recent: movementRows.filter(row => allowed.has(row.outletId)).slice(0, 12).map(row => ({ outlet: outletName.get(row.outletId) ?? row.outletId, product_name: productName.get(row.productId) ?? row.productId, movement_type: row.movementType, quantity: row.quantity, when: istHourLabel(row.createdAt), notes: row.notes })) },
+        audit_activity: { by_action: auditByAction, recent: auditRows.filter(row => !row.outletId || allowed.has(row.outletId)).slice(0, 12).map(row => ({ user: profileName.get(row.userId) ?? row.userId, action: row.action, entity_type: row.entityType, outlet: row.outletId ? outletName.get(row.outletId) ?? row.outletId : "All outlets", when: istHourLabel(row.createdAt) })) },
+        purchases: { receipts_in_period: receiptInPeriod.length, receipt_value: receiptValue, suppliers: [...new Set(receiptInPeriod.map(row => row.supplier))].slice(0, 10) },
+        transfers: { pending: transferRows.filter(row => row.status === "pending").length, approved: transferRows.filter(row => row.status === "approved").length, completed: transferRows.filter(row => row.status === "completed").length, cancelled: transferRows.filter(row => row.status === "cancelled").length },
+        data_quality: {
+          missing_current_month_costs: missingCurrentCosts,
+          active_products_without_stock_row: missingStockRows.slice(0, 20),
+          active_products_without_stock_row_count: missingStockRows.length,
+          products_with_zero_or_negative_cost: productRows.filter(row => row.isActive && row.costPrice <= 0).map(row => row.name),
+          products_selling_below_cost: productRows.filter(row => row.isActive && row.sellingPrice < row.costPrice).map(row => ({ product_name: row.name, selling_price: row.sellingPrice, cost_price: row.costPrice })),
+          negative_stock_rows: stockItems.filter(row => row.current_quantity < 0).map(row => ({ outlet: row.outlet_name, product_name: row.product_name, current_quantity: row.current_quantity })),
+          duplicate_bill_numbers: [...billNumbers.entries()].filter(([, count]) => count > 1).map(([bill_number, count]) => ({ bill_number, count })),
+          bills_without_customer_in_period: walkInBills,
+          inactive_products_sold_in_period: [...new Set(salesLines.filter(line => productRows.find(product => product.id === line.productId)?.isActive === false).map(line => line.productName))],
+          outlets_without_assigned_staff: teamOverview.staff_per_outlet.filter(row => row.assigned_staff === 0).map(row => row.outlet),
+        },
+      };
       const focusedSales = salesByPeriod[periodKey] ?? salesByPeriod.today ?? { gross_sales: 0, discounts: 0, tax: 0, billed_total: 0, returns: 0, net_sales: 0, transactions: 0, average_bill_value: null };
       const snapshot = {
         scope: { access: "full", signed_in_role: access.role, outlets: outletRows.map(row => ({ name: row.name, code: row.code, city: row.city })), scope_note: "Full access: figures cover every outlet listed here, not just one selected outlet. sales_by_outlet breaks sales down per outlet for every period; focused_period holds the detailed breakdown for the period the question is about." },
@@ -1232,6 +1343,7 @@ export const Actions = {
         catalog: catalogOverview,
         team: teamOverview,
         anomalies,
+        diagnostics,
         freshness: { ...freshness, generated_at: now.toISOString() },
       };
       const historyText = args.history.slice(-8).map(entry => `${entry.role === "user" ? "User" : "Assistant"}: ${entry.text}`).join("\n");

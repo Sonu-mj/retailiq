@@ -83,6 +83,24 @@ export type AgentSnapshot = {
     unresolved_count: number;
     events: Array<{ outlet: string; type: string; severity: string; score: number; summary: string; date: string }>;
   };
+  diagnostics?: {
+    product_profitability: Array<{ product_name: string; category: string; units: number; revenue: number; cogs: number; returns: number; wastage: number; net_revenue: number; gross_profit: number; gross_margin_percent: number | null; contribution_after_wastage: number }>;
+    weakest_products: Array<{ product_name: string; units: number; net_revenue: number; gross_profit: number; gross_margin_percent: number | null; wastage: number; contribution_after_wastage: number }>;
+    high_revenue_low_margin_products: Array<{ product_name: string; units: number; net_revenue: number; gross_profit: number; gross_margin_percent: number | null; contribution_after_wastage: number }>;
+    weakest_outlet_products: Array<{ outlet: string; product_name: string; units: number; net_revenue: number; gross_margin_percent: number | null; contribution_after_wastage: number }>;
+    category_profitability: Array<{ category: string; units: number; revenue: number; cogs: number; gross_profit: number; gross_margin_percent: number | null }>;
+    hourly_performance: Array<{ hour_ist: number; bills: number; billed_total: number; discounts: number }>;
+    peak_hour: { hour_ist: number; bills: number; billed_total: number } | null;
+    quietest_trading_hour: { hour_ist: number; bills: number; billed_total: number } | null;
+    discounts: { discounted_bills: number; total_bills: number; discount_amount: number; subtotal: number; by_outlet: Array<{ outlet: string; discounted_bills: number; bills: number; discount: number; discount_rate_percent: number | null }> };
+    previous_period: { current: Record<string, number>; previous: Record<string, number>; change: Record<string, number> };
+    stock_cover: { dead_stock: Array<{ outlet: string; product_name: string; current_quantity: number; stock_value: number }>; dead_stock_value: number; overstock: Array<{ outlet: string; product_name: string; current_quantity: number; stock_value: number; cover_days: number | null }>; overstock_value: number };
+    inventory_movements: { by_type: Array<{ movement_type: string; count: number; quantity: number; value: number }>; recent: Array<{ outlet: string; product_name: string; movement_type: string; quantity: number; when: string }> };
+    audit_activity: { by_action: Array<{ action: string; count: number }>; recent: Array<{ user: string; action: string; entity_type: string; outlet: string; when: string }> };
+    purchases: { receipts_in_period: number; receipt_value: number; suppliers: string[] };
+    transfers: { pending: number; approved: number; completed: number; cancelled: number };
+    data_quality: { missing_current_month_costs: string[]; active_products_without_stock_row_count: number; products_with_zero_or_negative_cost: string[]; products_selling_below_cost: Array<{ product_name: string; selling_price: number; cost_price: number }>; negative_stock_rows: unknown[]; duplicate_bill_numbers: unknown[]; bills_without_customer_in_period: number; inactive_products_sold_in_period: string[]; outlets_without_assigned_staff: string[] };
+  };
 };
 
 type HistoryEntry = { role: "user" | "assistant"; text: string };
@@ -154,7 +172,53 @@ function profitDiagnosis(snapshot: AgentSnapshot, periodLabel: string, outletNam
     lines.push("Check the largest cost line first, then returns and wastage. Revenue alone does not create profit when COGS and fixed operating costs absorb the gross margin.");
   }
 
+  const diagnostics = snapshot.diagnostics;
+  if (diagnostics) {
+    const weak = diagnostics.weakest_products[0];
+    const lowMargin = diagnostics.high_revenue_low_margin_products[0];
+    if (weak) lines.push(`Product evidence: ${weak.product_name} is the weakest contributor after wastage at ${inr(weak.contribution_after_wastage)} on ${inr(weak.net_revenue)} net revenue${weak.gross_margin_percent == null ? "" : ` (${weak.gross_margin_percent.toFixed(1)}% gross margin)`}.`);
+    if (lowMargin && lowMargin.product_name !== weak?.product_name) lines.push(`Lowest-margin seller: ${lowMargin.product_name} at ${lowMargin.gross_margin_percent?.toFixed(1) ?? "unknown"}% gross margin on ${inr(lowMargin.net_revenue)} net revenue.`);
+    if (diagnostics.discounts.discount_amount > 0) lines.push(`Discount leakage in this period is ${inr(diagnostics.discounts.discount_amount)} across ${diagnostics.discounts.discounted_bills} of ${diagnostics.discounts.total_bills} bills.`);
+    const change = diagnostics.previous_period.change;
+    if ((diagnostics.previous_period.previous.net_sales ?? 0) > 0) lines.push(`Versus the previous equivalent period, net sales changed by ${inr(change.net_sales ?? 0)}, COGS by ${inr(change.cogs ?? 0)}, wastage by ${inr(change.wastage ?? 0)}, operating costs by ${inr(change.operating_costs ?? 0)}, and net profit by ${inr(change.net_profit ?? 0)}.`);
+  }
+
   return lines.join("\n");
+}
+
+function fullAudit(snapshot: AgentSnapshot, periodLabel: string) {
+  const rows = snapshot.focused_period.outlet_comparison;
+  const netSales = money(rows.reduce((sum, row) => sum + row.net_sales, 0));
+  const netProfit = money(rows.reduce((sum, row) => sum + row.net_profit, 0));
+  const grossProfit = money(rows.reduce((sum, row) => sum + row.gross_profit, 0));
+  const operatingCosts = money(rows.reduce((sum, row) => sum + row.operating_costs, 0));
+  const worstOutlet = [...rows].sort((a, b) => a.net_profit - b.net_profit)[0];
+  const d = snapshot.diagnostics;
+  const findings: string[] = [];
+  findings.push(`Full RetailIQ audit for ${periodLabel}: net sales ${inr(netSales)}, gross profit ${inr(grossProfit)}, operating costs ${inr(operatingCosts)}, net profit ${inr(netProfit)}.`);
+  if (operatingCosts > grossProfit) findings.push(`Fixed-cost absorption is the main problem: operating costs exceed gross profit by ${inr(operatingCosts - grossProfit)}. Staff cost ${inr(snapshot.focused_period.expenses.staff_cost)} and rent ${inr(snapshot.focused_period.expenses.rent)} are the largest lines.`);
+  if (worstOutlet) findings.push(`Worst outlet: ${worstOutlet.outlet}, net profit ${inr(worstOutlet.net_profit)} on ${inr(worstOutlet.net_sales)} net sales. Check its staff/rent allocation against sales first.`);
+  if (d?.weakest_products[0]) { const p = d.weakest_products[0]; findings.push(`Weakest product: ${p.product_name}, contribution after wastage ${inr(p.contribution_after_wastage)}, gross margin ${p.gross_margin_percent?.toFixed(1) ?? "unknown"}%. Check price, cost price, portioning and wastage.`); }
+  if (d && d.discounts.discount_amount > 0) findings.push(`Discounts leaked ${inr(d.discounts.discount_amount)} across ${d.discounts.discounted_bills} bills.`);
+  if (snapshot.focused_period.sales.returns > 0) findings.push(`Returns were ${inr(snapshot.focused_period.sales.returns)}. Top reason: ${snapshot.focused_period.returns_by_reason[0]?.reason ?? "not recorded"}.`);
+  if (snapshot.focused_period.wastage.total_cost > 0) findings.push(`Wastage was ${inr(snapshot.focused_period.wastage.total_cost)}. Top reason: ${snapshot.focused_period.wastage.by_reason[0]?.reason ?? "not recorded"}.`);
+  if (d && d.stock_cover.dead_stock_value > 0) findings.push(`Dead stock with no sales in 30 days ties up ${inr(d.stock_cover.dead_stock_value)}. Biggest item: ${d.stock_cover.dead_stock[0]?.product_name ?? "none"} at ${d.stock_cover.dead_stock[0]?.outlet ?? ""}.`);
+  if (snapshot.inventory.low_stock + snapshot.inventory.critical + snapshot.inventory.out_of_stock > 0) findings.push(`Stock risk: ${snapshot.inventory.low_stock} low, ${snapshot.inventory.critical} critical, ${snapshot.inventory.out_of_stock} out of stock.`);
+  if (snapshot.anomalies.unresolved_count > 0 || snapshot.business_alerts.length > 0) findings.push(`Signals to investigate: ${snapshot.anomalies.unresolved_count} unresolved anomalies and ${snapshot.business_alerts.length} business alerts.`);
+  if (d) {
+    const dq = d.data_quality;
+    const issues = [
+      dq.missing_current_month_costs.length ? `missing current-month costs for ${dq.missing_current_month_costs.join(", ")}` : "",
+      dq.active_products_without_stock_row_count ? `${dq.active_products_without_stock_row_count} active product/outlet stock rows missing` : "",
+      dq.products_selling_below_cost.length ? `${dq.products_selling_below_cost.length} products selling below cost` : "",
+      dq.negative_stock_rows.length ? `${dq.negative_stock_rows.length} negative stock rows` : "",
+      dq.duplicate_bill_numbers.length ? `${dq.duplicate_bill_numbers.length} duplicate bill numbers` : "",
+      dq.outlets_without_assigned_staff.length ? `no assigned staff for ${dq.outlets_without_assigned_staff.join(", ")}` : "",
+    ].filter(Boolean);
+    if (issues.length) findings.push(`Data/setup issues: ${issues.join("; ")}.`);
+  }
+  findings.push("Priority order: fix the worst outlet cost-to-sales ratio, reprice or reduce cost on weak-margin products, stop discount/return/wastage leakage, clear dead stock, then clean data/setup gaps.");
+  return findings.map((line, index) => index === 0 || index === findings.length - 1 ? line : `${index}. ${line}`).join("\n");
 }
 
 export function buildAgentAnswer(snapshot: AgentSnapshot, message: string, history: HistoryEntry[], periodLabel: string) {
@@ -172,6 +236,55 @@ export function buildAgentAnswer(snapshot: AgentSnapshot, message: string, histo
 
   if (has(question, /^(hi|hello|hey|namaste)\b/) || has(question, /what can you do|help me|how can you help/)) {
     return "Ask me about sales, profit, COGS, rent, staff cost, utilities, returns, wastage, stock, top products, outlet comparison, customers, payments, anomalies or demand forecast. For example: “Why is profit low today?” or “Which outlet is performing worst this week?”";
+  }
+
+  const d = snapshot.diagnostics;
+  if (has(question, /full audit|audit.*business|find all problems|all problems|pinpoint|diagnose|diagnosis|what is wrong|whats wrong|improve profit|increase profit|action plan|what should i do|recommend|suggest.*improve|act like/)) {
+    return fullAudit(snapshot, periodLabel);
+  }
+  if (d && has(question, /product margin|worst product|weakest product|product profit|least profitable|low margin product|which product.*loss|product.*contribution/)) {
+    const rows = d.weakest_products.slice(0, 5);
+    return rows.length ? `Weakest products for ${periodLabel} by contribution after wastage:\n${rows.map((row, index) => `${index + 1}. ${row.product_name}: contribution ${inr(row.contribution_after_wastage)}, net revenue ${inr(row.net_revenue)}, gross margin ${row.gross_margin_percent?.toFixed(1) ?? "unknown"}%, wastage ${inr(row.wastage)}`).join("\n")}` : `No product profitability data for ${periodLabel}.`;
+  }
+  if (d && has(question, /category margin|category profit|worst category|best category/)) {
+    return d.category_profitability.length ? `Category profitability for ${periodLabel}:\n${d.category_profitability.map((row, index) => `${index + 1}. ${row.category}: revenue ${inr(row.revenue)}, COGS ${inr(row.cogs)}, gross profit ${inr(row.gross_profit)}, margin ${row.gross_margin_percent?.toFixed(1) ?? "unknown"}%`).join("\n")}` : `No category profitability data for ${periodLabel}.`;
+  }
+  if (d && has(question, /dead stock|overstock|stock cover|slow moving|not selling|inventory.*blocked|money.*stock/)) {
+    const dead = d.stock_cover.dead_stock.slice(0, 5); const over = d.stock_cover.overstock.slice(0, 5);
+    return `Dead stock with no sales in 30 days ties up ${inr(d.stock_cover.dead_stock_value)}.${dead.length ? `\nBiggest dead stock:\n${dead.map(row => `- ${row.product_name} at ${row.outlet}: ${row.current_quantity} units, ${inr(row.stock_value)}`).join("\n")}` : ""}${over.length ? `\nOverstock over 60 days cover ties up ${inr(d.stock_cover.overstock_value)}:\n${over.map(row => `- ${row.product_name} at ${row.outlet}: ${row.current_quantity} units, about ${Math.round(row.cover_days ?? 0)} days cover, ${inr(row.stock_value)}`).join("\n")}` : ""}`;
+  }
+  if (d && has(question, /discount|leakage|offer.*loss|price cut/)) {
+    const rate = d.discounts.subtotal > 0 ? d.discounts.discount_amount / d.discounts.subtotal * 100 : 0;
+    return `Discounts for ${periodLabel}: ${inr(d.discounts.discount_amount)} across ${d.discounts.discounted_bills} of ${d.discounts.total_bills} bills (${rate.toFixed(1)}% of subtotal). By outlet: ${d.discounts.by_outlet.map(row => `${row.outlet} ${inr(row.discount)} (${row.discount_rate_percent?.toFixed(1) ?? "0.0"}%)`).join(", ")}.`;
+  }
+  if (d && has(question, /peak hour|quiet hour|dead hour|hourly|best time|slow time|rush hour/)) {
+    if (!d.hourly_performance.length) return `No hourly sales data for ${periodLabel}.`;
+    return `Hourly performance for ${periodLabel}: peak ${d.peak_hour?.hour_ist}:00 with ${inr(d.peak_hour?.billed_total ?? 0)} across ${d.peak_hour?.bills ?? 0} bills. Quietest trading hour ${d.quietest_trading_hour?.hour_ist}:00 with ${inr(d.quietest_trading_hour?.billed_total ?? 0)} across ${d.quietest_trading_hour?.bills ?? 0} bills.\n${d.hourly_performance.map(row => `${row.hour_ist}:00 ${inr(row.billed_total)} (${row.bills} bills)`).join(", ")}`;
+  }
+  if (d && has(question, /previous period|compared to previous|why.*changed|change.*profit|profit.*change|better or worse/)) {
+    const c = d.previous_period;
+    if ((c.previous.net_sales ?? 0) <= 0) return "There is no previous equivalent period with sales to compare against yet.";
+    return `Versus the previous equivalent period: net sales ${inr(c.change.net_sales ?? 0)}, COGS ${inr(c.change.cogs ?? 0)}, gross profit ${inr(c.change.gross_profit ?? 0)}, returns ${inr(c.change.returns ?? 0)}, wastage ${inr(c.change.wastage ?? 0)}, operating costs ${inr(c.change.operating_costs ?? 0)}, net profit ${inr(c.change.net_profit ?? 0)}. Current net profit is ${inr(c.current.net_profit ?? 0)} versus ${inr(c.previous.net_profit ?? 0)} previously.`;
+  }
+  if (d && has(question, /data quality|missing data|wrong data|setup issue|configuration|duplicate bill|negative stock|below cost/)) {
+    const dq = d.data_quality;
+    const issues = [
+      dq.missing_current_month_costs.length ? `Missing current-month costs: ${dq.missing_current_month_costs.join(", ")}` : "",
+      dq.active_products_without_stock_row_count ? `${dq.active_products_without_stock_row_count} active product/outlet stock rows missing` : "",
+      dq.products_with_zero_or_negative_cost.length ? `Zero/negative cost products: ${dq.products_with_zero_or_negative_cost.join(", ")}` : "",
+      dq.products_selling_below_cost.length ? `Selling below cost: ${dq.products_selling_below_cost.map(row => `${row.product_name} sells ${inr(row.selling_price)} vs cost ${inr(row.cost_price)}`).join(", ")}` : "",
+      dq.negative_stock_rows.length ? `${dq.negative_stock_rows.length} negative stock rows` : "",
+      dq.duplicate_bill_numbers.length ? `${dq.duplicate_bill_numbers.length} duplicate bill numbers` : "",
+      dq.inactive_products_sold_in_period.length ? `Inactive products sold: ${dq.inactive_products_sold_in_period.join(", ")}` : "",
+      dq.outlets_without_assigned_staff.length ? `Outlets without assigned staff: ${dq.outlets_without_assigned_staff.join(", ")}` : "",
+    ].filter(Boolean);
+    return issues.length ? `Data/setup issues found:\n${issues.map(issue => `- ${issue}`).join("\n")}` : "No major data-quality issues found in costs, stock rows, product costs, bill numbers or staff assignment.";
+  }
+  if (d && has(question, /audit log|who changed|recent changes|activity log/)) {
+    return d.audit_activity.recent.length ? `Recent audit activity:\n${d.audit_activity.recent.slice(0, 8).map(row => `- ${row.when}: ${row.user} ${row.action.replaceAll("_", " ")} (${row.entity_type}) at ${row.outlet}`).join("\n")}\nActions in ${periodLabel}: ${d.audit_activity.by_action.map(row => `${row.action.replaceAll("_", " ")} ${row.count}`).join(", ") || "none"}.` : "No audit activity is recorded yet.";
+  }
+  if (d && has(question, /inventory movement|stock movement|adjustment|purchase|supplier|receipt|transfer/)) {
+    return `Inventory movements for ${periodLabel}: ${d.inventory_movements.by_type.map(row => `${row.movement_type.replaceAll("_", " ")} ${row.count} entries, quantity ${row.quantity}, value ${inr(row.value)}`).join("; ") || "none recorded"}. Purchases: ${d.purchases.receipts_in_period} receipts worth ${inr(d.purchases.receipt_value)}${d.purchases.suppliers.length ? ` from ${d.purchases.suppliers.join(", ")}` : ""}. Transfers: ${d.transfers.pending} pending, ${d.transfers.approved} approved, ${d.transfers.completed} completed, ${d.transfers.cancelled} cancelled.`;
   }
 
   const wantsWhyProfit = has(question, /(why|reason|problem|cause).*(profit|loss|margin|revenue|sales)|(high revenue|more revenue|sales.*high).*(low profit|less profit|loss)|profit.*(low|less|negative|not increasing)|revenue.*profit/);

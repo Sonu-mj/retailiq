@@ -17,7 +17,7 @@ create or replace function public.retailiq_complete_bill(
   p_movements jsonb
 ) returns jsonb
 language plpgsql
-security invoker
+security definer
 set search_path = public
 as $$
 declare
@@ -85,7 +85,13 @@ exception
 end;
 $$;
 
+revoke execute on function public.retailiq_complete_bill(jsonb,jsonb,jsonb) from public;
+revoke execute on function public.retailiq_complete_bill(jsonb,jsonb,jsonb) from anon;
 grant execute on function public.retailiq_complete_bill(jsonb,jsonb,jsonb) to authenticated;
+grant execute on function public.retailiq_complete_bill(jsonb,jsonb,jsonb) to service_role;
+alter function public.assign_bill_number() security definer;
+alter function public.assign_bill_number() set search_path = public;
+grant select, insert, update on public.bills, public.bill_items, public.inventory, public.inventory_movements, public.audit_logs, public.invoice_sequences to authenticated;
 
 -- The in-app cutover runs with the signed-in owner's JWT, never a service-role
 -- key. These narrowly scoped policies let an authenticated owner insert missing

@@ -597,8 +597,8 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
     if(!config.url||!config.anonKey)return{ok:false,bill_number:"",error:"Supabase is not configured."};
     try{
       const response=await fetch(`${config.url}/rest/v1/rpc/retailiq_complete_bill`,{method:"POST",headers:{apikey:config.anonKey,authorization:`Bearer ${args.access_token}`,"content-type":"application/json"},body:JSON.stringify({p_bill:args.bill,p_items:args.items,p_movements:args.movements}),signal:AbortSignal.timeout(30000)});
-      const payload=await response.json().catch(()=>null) as {ok?:unknown;bill_number?:unknown;error?:unknown}|null;
-      if(!response.ok)return{ok:false,bill_number:"",error:response.status===404?"The Supabase checkout function is not installed. Run supabase/go_live_cutover.sql in the Supabase SQL Editor.":typeof payload?.error==="string"?payload.error:`Checkout failed (HTTP ${response.status}).`};
+      const payload=await response.json().catch(()=>null) as {ok?:unknown;bill_number?:unknown;error?:unknown;message?:unknown;details?:unknown;hint?:unknown;code?:unknown}|null;
+      if(!response.ok)return{ok:false,bill_number:"",error:response.status===404?"The Supabase checkout function is not installed. Run supabase/go_live_cutover.sql in the Supabase SQL Editor.":typeof payload?.error==="string"&&payload.error?payload.error:typeof payload?.message==="string"&&payload.message?`Checkout failed: ${payload.message}${typeof payload.code==="string"&&payload.code?` (${payload.code})`:""}`:`Checkout failed (HTTP ${response.status}).`};
       return{ok:payload?.ok===true,bill_number:typeof payload?.bill_number==="string"?payload.bill_number:"",error:typeof payload?.error==="string"?payload.error:""};
     }catch{return{ok:false,bill_number:"",error:"Supabase could not be reached during checkout."};}
   },

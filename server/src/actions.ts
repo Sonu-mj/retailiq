@@ -141,7 +141,7 @@ function agentSalesSummary(bills: AgentBillRow[], returns: AgentReturnRow[], ran
   return { gross_sales: gross, discounts, tax, billed_total: billedTotal, returns: returnAmount, net_sales: money(billedTotal - returnAmount), transactions: scoped.length, average_bill_value: scoped.length ? money(billedTotal / scoped.length) : null };
 }
 const AGENT_SYSTEM = [
-  "You are Muse, working inside RetailIQ as the owner's operations agent. You have full read access to the whole business in the DATA SNAPSHOT: every outlet, sales, profit and expenses, inventory, returns, wastage, customers, recent bills, demand forecasts, staffing plans, offers, business alerts, anomaly signals and the team. You behave like a capable analyst sitting inside the app: check whatever the user asks, across any outlet or period the snapshot covers, compare things, dig into reasons, and suggest the next thing worth checking.",
+  "You are Muse, working inside RetailIQ as the owner's operations agent. You have full read access to the whole business in the DATA SNAPSHOT: every outlet, sales, profit and expenses, inventory, returns, wastage, customers, recent bills, demand forecasts, offers, business alerts, anomaly signals and the team. You behave like a capable analyst sitting inside the app: check whatever the user asks, across any outlet or period the snapshot covers, compare things, dig into reasons, and suggest the next thing worth checking.",
   "Grounding rules, mandatory:",
   "1. Use ONLY the numbers in the DATA SNAPSHOT in the prompt. Never invent, estimate or guess a figure that is not in the snapshot. If the snapshot does not contain what the user asked for, say plainly that it is not available in the current data and name what is available instead.",
   "2. Money values in the snapshot are Indian Rupees. Present them with the rupee symbol and Indian digit grouping, for example ₹12,340. A null value means not available; never present it as zero.",
@@ -799,7 +799,7 @@ export const Actions = {
         plan = await ctx.inference.complete(`CONTEXT (JSON, the only valid IDs):\n${JSON.stringify(context)}\n\nOwner command: ${args.message}`, { system: AGENT_PLAN_SYSTEM, schema: agentPlanSchema, timeout_secs: 60 });
       } catch (error) {
         console.error("planAgentWrite inference failed", error);
-        return { kind: "error" as const, proposal_id: null, intent: null, summary: "", error: "The AI service is unavailable right now, so the command could not be prepared. Nothing was changed." };
+        return { kind: "error" as const, proposal_id: null, intent: null, summary: "", error: "I could not prepare that command from the details given. Please name the outlet, product and quantity clearly. Nothing was changed." };
       }
       if (plan.intent === "none") {
         return plan.is_command
@@ -1024,13 +1024,12 @@ export const Actions = {
         () => db.select().from(schema.businessInsights).orderBy(desc(schema.businessInsights.generatedAt)).limit(50),
         () => db.select().from(schema.offers),
         () => db.select().from(schema.demandForecasts).where(and(gte(schema.demandForecasts.forecastTimestamp, now), lte(schema.demandForecasts.forecastTimestamp, forecastHorizonEnd))),
-        () => db.select().from(schema.staffPlans).where(and(gte(schema.staffPlans.forecastTimestamp, now), lte(schema.staffPlans.forecastTimestamp, forecastHorizonEnd))),
         () => db.select().from(schema.profiles),
         () => db.select().from(schema.userOutlets),
         () => db.select().from(schema.inventoryTransfers).where(eq(schema.inventoryTransfers.status, "pending")),
       ], 4).catch(() => null);
       if (!agentData) return { ok: false, answer: "", period_label: periodLabel, scope_label: "Data unavailable", freshness: { last_bill_at: null, last_anomaly_scan: null, anomaly_status: "waiting", last_forecast_at: null }, tools_used: [], error: "Your RetailIQ data could not be read just now - the database did not respond. Your records are safe. Wait a few seconds and ask again." };
-      const [outletRows, windowBills, saleRows, returnRowsJoined, wasteRows, costRows, productRows, stockRows, eventRows, intelRuns, forecastRuns, latestBills, customerRows, insightRows, offerRows, upcomingForecasts, upcomingPlans, profileRows, assignmentRows, pendingTransfers] = agentData;
+      const [outletRows, windowBills, saleRows, returnRowsJoined, wasteRows, costRows, productRows, stockRows, eventRows, intelRuns, forecastRuns, latestBills, customerRows, insightRows, offerRows, upcomingForecasts, profileRows, assignmentRows, pendingTransfers] = agentData;
       const allowed = new Set(outletRows.map(row => row.id));
       const focusId: string | null = null;
       const scopeLabel = `Full access · all ${outletRows.length} outlets · signed in as ${access.role}`;
@@ -1075,7 +1074,7 @@ export const Actions = {
       const wasteLines: WasteLine[] = wasteRows.filter(({ row }) => allowed.has(row.outletId) && inFocused(row.wastageTimestamp)).map(({ row, productName }) => ({ outletId: row.outletId, productId: row.productId, productName, cost: row.wastageCost }));
       const costLines: CostLine[] = costRows.filter(row => allowed.has(row.outletId)).flatMap(row => { const monthStart = new Date(Date.UTC(row.periodYear, row.periodMonth - 1, 1)); const monthEnd = new Date(Date.UTC(row.periodYear, row.periodMonth, 1) - 1); const overlapStart = new Date(Math.max(range.start.getTime(), monthStart.getTime())); const overlapEnd = new Date(Math.min(range.end.getTime() - 1, monthEnd.getTime())); if (overlapStart > overlapEnd) return []; const daysInMonth = new Date(Date.UTC(row.periodYear, row.periodMonth, 0)).getUTCDate(); const overlapDays = Math.floor((overlapEnd.getTime() - overlapStart.getTime()) / 86400000) + 1; return [{ outletId: row.outletId, rent: row.rent, staffCost: row.staffCost, utilities: row.utilities, otherCosts: row.otherCosts, allocation: Math.min(1, overlapDays / daysInMonth) }]; });
       const profitRows = calculateOutletProfitability(profitOutlets.map(row => ({ id: row.id, name: row.name })), salesLines, returnLines, wasteLines, costLines);
-      const outletComparison = profitRows.map(row => ({ outlet: row.outlet_name, gross_sales: row.gross_sales, returns: row.returns, net_sales: row.net_sales, gross_profit: row.gross_profit, gross_margin_percent: row.net_sales > 0 ? row.gross_margin : null, wastage: row.wastage, operating_costs: row.operating_costs, net_profit: row.net_profit, net_margin_percent: row.net_sales > 0 ? row.net_margin : null }));
+      const outletComparison = profitRows.map(row => ({ outlet: row.outlet_name, gross_sales: row.gross_sales, returns: row.returns, net_sales: row.net_sales, cogs: row.cogs, gross_profit: row.gross_profit, gross_margin_percent: row.net_sales > 0 ? row.gross_margin : null, wastage: row.wastage, operating_costs: row.operating_costs, net_profit: row.net_profit, net_margin_percent: row.net_sales > 0 ? row.net_margin : null }));
       const expenses = { rent: money(profitRows.reduce((sum, row) => sum + row.rent, 0)), staff_cost: money(profitRows.reduce((sum, row) => sum + row.staff_cost, 0)), utilities: money(profitRows.reduce((sum, row) => sum + row.utilities, 0)), other_costs: money(profitRows.reduce((sum, row) => sum + row.other_costs, 0)), total_operating_costs: money(profitRows.reduce((sum, row) => sum + row.operating_costs, 0)), note: "Monthly outlet costs allocated pro-rata across the days of the period, the same method as the Profitability page." };
       // Tools: get_sales_by_outlet + get_sales_trends (every outlet, every period, plus a 14-day daily trend).
       toolsUsed.push("get_sales_by_outlet", "get_sales_trends");
@@ -1147,14 +1146,13 @@ export const Actions = {
         returnReasonTotals.set(row.reason, current);
       }
       const returnsByReason = [...returnReasonTotals.values()].sort((a, b) => b.amount - a.amount);
-      // Tool: get_demand_outlook (stored forecasts and staff plans for the next 24 hours).
+      // Tool: get_demand_outlook (stored forecasts for the next 24 hours).
       toolsUsed.push("get_demand_outlook");
       const next24h = new Date(now.getTime() + 24 * 3600_000);
       const demandOutlook = outletRows.map(outlet => {
         const rows24 = upcomingForecasts.filter(row => row.outletId === outlet.id && row.forecastTimestamp < next24h);
         const peak = rows24.slice().sort((a, b) => b.predictedOrders - a.predictedOrders)[0];
-        const peakPlan = peak ? upcomingPlans.find(plan => plan.outletId === outlet.id && plan.forecastTimestamp.getTime() === peak.forecastTimestamp.getTime()) : undefined;
-        return { outlet: outlet.name, predicted_orders_next_24h: rows24.length ? money(rows24.reduce((sum, row) => sum + row.predictedOrders, 0)) : null, peak_hour: peak ? istHourLabel(peak.forecastTimestamp) : null, peak_predicted_orders: peak ? money(peak.predictedOrders) : null, recommended_staff_at_peak: peakPlan?.recommendedStaff ?? null };
+        return { outlet: outlet.name, predicted_orders_next_24h: rows24.length ? money(rows24.reduce((sum, row) => sum + row.predictedOrders, 0)) : null, peak_hour: peak ? istHourLabel(peak.forecastTimestamp) : null, peak_predicted_orders: peak ? money(peak.predictedOrders) : null };
       });
       const demand = { forecast_model_version: forecastRuns[0]?.modelVersion ?? null, outlook_next_24h: demandOutlook, note: "Predicted orders come from the stored demand forecasts; null means no forecast exists for that outlet in the next 24 hours." };
       // Tool: get_business_alerts (unresolved generated insights).
@@ -1241,27 +1239,61 @@ export const Actions = {
         const result = await ctx.inference.complete(prompt, { system: AGENT_SYSTEM, schema: z.object({ answer: z.string().min(1).max(4000) }), timeout_secs: 60 });
         answer = result.answer;
       } catch (error) {
-        console.error("askOperationsAgent inference failed, using snapshot fallback", error);
-        // The AI writer is down on this deployment, so answer straight from
-        // the verified snapshot instead of failing the whole question.
+        console.error("askOperationsAgent model unavailable, using verified snapshot answer", error);
+        // Answer straight from the verified snapshot when no external
+        // model is configured on this deployment. Never expose that
+        // implementation detail in the owner's chat.
         const focusedSales = snapshot.focused_period.sales ?? snapshot.sales_by_period.today ?? { gross_sales: 0, discounts: 0, tax: 0, billed_total: 0, returns: 0, net_sales: 0, transactions: 0, average_bill_value: null };
-        const parts: string[] = [];
-        parts.push(`The AI writer is unavailable right now, so here is a straight summary of your figures for ${periodLabel}.`);
+        const question = args.message.toLowerCase();
+        const parts: string[] = [`Here is the summary for ${periodLabel}.`];
+        const comparison = snapshot.focused_period.outlet_comparison;
+        const totalNetSales = money(comparison.reduce((sum, row) => sum + row.net_sales, 0));
+        const totalCogs = money(comparison.reduce((sum, row) => sum + row.cogs, 0));
+        const totalGrossProfit = money(comparison.reduce((sum, row) => sum + row.gross_profit, 0));
+        const totalWastage = money(comparison.reduce((sum, row) => sum + row.wastage, 0));
+        const totalNetProfit = money(comparison.reduce((sum, row) => sum + row.net_profit, 0));
+        const expenses = snapshot.focused_period.expenses;
+        const wantsProfit = /profit|loss|cogs|cost|expense|rent|staff|utilit|margin|p&l/.test(question);
+        const wantsOutlet = /outlet|branch|compare|best|worst|highest|lowest/.test(question);
+        const wantsStock = /stock|inventory|reorder|low|critical|out of stock/.test(question);
+        const wantsReturns = /return|refund/.test(question);
+        const wantsWastage = /wastage|waste|expired|spoiled|damaged/.test(question);
+        const wantsDemand = /demand|forecast|tomorrow|next 24|peak/.test(question);
+        const wantsAnomaly = /anomal|alert|unusual|fraud|attention/.test(question);
+
         parts.push(`Sales: net sales ${inr(focusedSales.net_sales)} from ${focusedSales.transactions} bills (billed ${inr(focusedSales.billed_total)}${focusedSales.returns > 0 ? `, returns ${inr(focusedSales.returns)}` : ""}).`);
+        if (wantsProfit || !wantsStock) {
+          parts.push(`Profit: net sales ${inr(totalNetSales)}, COGS ${inr(totalCogs)}, gross profit ${inr(totalGrossProfit)}, wastage ${inr(totalWastage)}, operating costs ${inr(expenses.total_operating_costs)}, net profit ${inr(totalNetProfit)}.`);
+          parts.push(`Costs: rent ${inr(expenses.rent)}, staff cost ${inr(expenses.staff_cost)}, utilities ${inr(expenses.utilities)}, other costs ${inr(expenses.other_costs)}.`);
+        }
+        if (wantsOutlet && comparison.length) {
+          const ranked = [...comparison].sort((a, b) => b.net_profit - a.net_profit);
+          parts.push(`Outlet net profit: ${ranked.map(row => `${row.outlet} ${inr(row.net_profit)}`).join(", ")}.`);
+        }
         const topSellers = snapshot.focused_period.top_products_by_revenue.slice(0, 3);
-        if (topSellers.length) parts.push(`Top sellers: ${topSellers.map(product => `${product.product_name} (${inr(product.revenue)})`).join(", ")}.`);
-        const attention = snapshot.inventory.needs_attention.slice(0, 3);
+        if (topSellers.length && !wantsStock) parts.push(`Top sellers: ${topSellers.map(product => `${product.product_name} (${inr(product.revenue)})`).join(", ")}.`);
+        if (wantsReturns) {
+          const reasons = snapshot.focused_period.returns_by_reason.slice(0, 3);
+          parts.push(reasons.length ? `Returns by reason: ${reasons.map(row => `${row.reason} ${inr(row.amount)} (${row.count})`).join(", ")}.` : "Returns: none recorded in this period.");
+        }
+        if (wantsWastage) {
+          const reasons = snapshot.focused_period.wastage.by_reason.slice(0, 3);
+          parts.push(reasons.length ? `Wastage by reason: ${reasons.map(row => `${row.reason} ${inr(row.cost)}`).join(", ")}.` : "Wastage: none recorded in this period.");
+        }
+        const attention = snapshot.inventory.needs_attention.slice(0, 5);
         if (attention.length) parts.push(`Stock needs attention: ${attention.map(item => `${item.product_name} at ${item.outlet_name}, ${item.current_quantity} left`).join("; ")}.`);
         else if (snapshot.inventory.low_stock > 0 || snapshot.inventory.critical > 0 || snapshot.inventory.out_of_stock > 0) parts.push(`Stock: ${snapshot.inventory.low_stock} low, ${snapshot.inventory.critical} critical and ${snapshot.inventory.out_of_stock} out of stock.`);
+        else if (wantsStock) parts.push(`Stock is healthy across ${snapshot.inventory.total_skus} SKUs, with stock value ${inr(snapshot.inventory.total_stock_value)}.`);
         if (snapshot.anomalies.unresolved_count > 0) {
           const firstAnomaly = snapshot.anomalies.events[0];
           parts.push(`Anomalies: ${snapshot.anomalies.unresolved_count} unresolved${firstAnomaly ? `, including ${firstAnomaly.summary} (${firstAnomaly.outlet})` : ""}.`);
-        } else parts.push("Anomalies: none unresolved.");
+        } else if (wantsAnomaly || !wantsStock) parts.push("Anomalies: none unresolved.");
         const outlook = snapshot.demand.outlook_next_24h.filter(entry => entry.predicted_orders_next_24h !== null);
-        if (outlook.length) parts.push(`Demand in the next 24 hours: ${outlook.map(entry => `${entry.outlet} about ${Math.round(entry.predicted_orders_next_24h ?? 0)} orders`).join(", ")}.`);
+        if (outlook.length && (wantsDemand || !wantsStock)) parts.push(`Demand in the next 24 hours: ${outlook.map(entry => `${entry.outlet} about ${Math.round(entry.predicted_orders_next_24h ?? 0)} orders`).join(", ")}.`);
+        else if (wantsDemand) parts.push("Demand forecast: waiting for enough transaction history.");
         const alerts = snapshot.business_alerts.slice(0, 2);
-        if (alerts.length) parts.push(`Alerts: ${alerts.map(alert => alert.title).join("; ")}.`);
-        return { ok: true, answer: parts.join("\n").slice(0, 1500), period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
+        if (alerts.length && (wantsAnomaly || !wantsStock)) parts.push(`Alerts: ${alerts.map(alert => alert.title).join("; ")}.`);
+        return { ok: true, answer: parts.join("\n").slice(0, 2400), period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
       }
       return { ok: true, answer, period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
     }

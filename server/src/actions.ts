@@ -5,6 +5,7 @@ import * as schema from "./schema";
 import { calculateOutletProfitability, type CostLine, type ReturnLine, type SaleLine, type WasteLine } from "./profitability";
 import { safeRandomUUID } from "./safeUuid";
 import { supabaseDb } from "./supabaseDb";
+import { buildAgentAnswer } from "./agentAnswer";
 
 const money = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
 const id = (prefix: string) => `${prefix}_${safeRandomUUID()}`;
@@ -1213,6 +1214,7 @@ export const Actions = {
         anomaly_status: anomalyStatus,
         last_forecast_at: lastForecast ? (lastForecast.generatedAt ?? lastForecast.trainedAt).toISOString() : null,
       };
+      const focusedSales = salesByPeriod[periodKey] ?? salesByPeriod.today ?? { gross_sales: 0, discounts: 0, tax: 0, billed_total: 0, returns: 0, net_sales: 0, transactions: 0, average_bill_value: null };
       const snapshot = {
         scope: { access: "full", signed_in_role: access.role, outlets: outletRows.map(row => ({ name: row.name, code: row.code, city: row.city })), scope_note: "Full access: figures cover every outlet listed here, not just one selected outlet. sales_by_outlet breaks sales down per outlet for every period; focused_period holds the detailed breakdown for the period the question is about." },
         metric_definitions: {
@@ -1222,7 +1224,7 @@ export const Actions = {
         sales_by_period: salesByPeriod,
         sales_by_outlet: salesByOutlet,
         daily_trend_last_14_days: dailyTrend,
-        focused_period: { label: periodLabel, sales: salesByPeriod[periodKey], top_products_by_revenue: topProducts, top_returned_products: topReturned, returns_by_reason: returnsByReason, category_sales: categorySales, payment_mix: paymentMix, top_customers: topCustomers, walk_in_bills_without_customer: walkInBills, wastage: wastageDetail, outlet_comparison: outletComparison, expenses },
+        focused_period: { label: periodLabel, sales: focusedSales, top_products_by_revenue: topProducts, top_returned_products: topReturned, returns_by_reason: returnsByReason, category_sales: categorySales, payment_mix: paymentMix, top_customers: topCustomers, walk_in_bills_without_customer: walkInBills, wastage: wastageDetail, outlet_comparison: outletComparison, expenses },
         recent_bills: recentBills,
         inventory,
         demand,
@@ -1240,60 +1242,12 @@ export const Actions = {
         answer = result.answer;
       } catch (error) {
         console.error("askOperationsAgent model unavailable, using verified snapshot answer", error);
-        // Answer straight from the verified snapshot when no external
-        // model is configured on this deployment. Never expose that
-        // implementation detail in the owner's chat.
-        const focusedSales = snapshot.focused_period.sales ?? snapshot.sales_by_period.today ?? { gross_sales: 0, discounts: 0, tax: 0, billed_total: 0, returns: 0, net_sales: 0, transactions: 0, average_bill_value: null };
-        const question = args.message.toLowerCase();
-        const parts: string[] = [`Here is the summary for ${periodLabel}.`];
-        const comparison = snapshot.focused_period.outlet_comparison;
-        const totalNetSales = money(comparison.reduce((sum, row) => sum + row.net_sales, 0));
-        const totalCogs = money(comparison.reduce((sum, row) => sum + row.cogs, 0));
-        const totalGrossProfit = money(comparison.reduce((sum, row) => sum + row.gross_profit, 0));
-        const totalWastage = money(comparison.reduce((sum, row) => sum + row.wastage, 0));
-        const totalNetProfit = money(comparison.reduce((sum, row) => sum + row.net_profit, 0));
-        const expenses = snapshot.focused_period.expenses;
-        const wantsProfit = /profit|loss|cogs|cost|expense|rent|staff|utilit|margin|p&l/.test(question);
-        const wantsOutlet = /outlet|branch|compare|best|worst|highest|lowest/.test(question);
-        const wantsStock = /stock|inventory|reorder|low|critical|out of stock/.test(question);
-        const wantsReturns = /return|refund/.test(question);
-        const wantsWastage = /wastage|waste|expired|spoiled|damaged/.test(question);
-        const wantsDemand = /demand|forecast|tomorrow|next 24|peak/.test(question);
-        const wantsAnomaly = /anomal|alert|unusual|fraud|attention/.test(question);
-
-        parts.push(`Sales: net sales ${inr(focusedSales.net_sales)} from ${focusedSales.transactions} bills (billed ${inr(focusedSales.billed_total)}${focusedSales.returns > 0 ? `, returns ${inr(focusedSales.returns)}` : ""}).`);
-        if (wantsProfit || !wantsStock) {
-          parts.push(`Profit: net sales ${inr(totalNetSales)}, COGS ${inr(totalCogs)}, gross profit ${inr(totalGrossProfit)}, wastage ${inr(totalWastage)}, operating costs ${inr(expenses.total_operating_costs)}, net profit ${inr(totalNetProfit)}.`);
-          parts.push(`Costs: rent ${inr(expenses.rent)}, staff cost ${inr(expenses.staff_cost)}, utilities ${inr(expenses.utilities)}, other costs ${inr(expenses.other_costs)}.`);
-        }
-        if (wantsOutlet && comparison.length) {
-          const ranked = [...comparison].sort((a, b) => b.net_profit - a.net_profit);
-          parts.push(`Outlet net profit: ${ranked.map(row => `${row.outlet} ${inr(row.net_profit)}`).join(", ")}.`);
-        }
-        const topSellers = snapshot.focused_period.top_products_by_revenue.slice(0, 3);
-        if (topSellers.length && !wantsStock) parts.push(`Top sellers: ${topSellers.map(product => `${product.product_name} (${inr(product.revenue)})`).join(", ")}.`);
-        if (wantsReturns) {
-          const reasons = snapshot.focused_period.returns_by_reason.slice(0, 3);
-          parts.push(reasons.length ? `Returns by reason: ${reasons.map(row => `${row.reason} ${inr(row.amount)} (${row.count})`).join(", ")}.` : "Returns: none recorded in this period.");
-        }
-        if (wantsWastage) {
-          const reasons = snapshot.focused_period.wastage.by_reason.slice(0, 3);
-          parts.push(reasons.length ? `Wastage by reason: ${reasons.map(row => `${row.reason} ${inr(row.cost)}`).join(", ")}.` : "Wastage: none recorded in this period.");
-        }
-        const attention = snapshot.inventory.needs_attention.slice(0, 5);
-        if (attention.length) parts.push(`Stock needs attention: ${attention.map(item => `${item.product_name} at ${item.outlet_name}, ${item.current_quantity} left`).join("; ")}.`);
-        else if (snapshot.inventory.low_stock > 0 || snapshot.inventory.critical > 0 || snapshot.inventory.out_of_stock > 0) parts.push(`Stock: ${snapshot.inventory.low_stock} low, ${snapshot.inventory.critical} critical and ${snapshot.inventory.out_of_stock} out of stock.`);
-        else if (wantsStock) parts.push(`Stock is healthy across ${snapshot.inventory.total_skus} SKUs, with stock value ${inr(snapshot.inventory.total_stock_value)}.`);
-        if (snapshot.anomalies.unresolved_count > 0) {
-          const firstAnomaly = snapshot.anomalies.events[0];
-          parts.push(`Anomalies: ${snapshot.anomalies.unresolved_count} unresolved${firstAnomaly ? `, including ${firstAnomaly.summary} (${firstAnomaly.outlet})` : ""}.`);
-        } else if (wantsAnomaly || !wantsStock) parts.push("Anomalies: none unresolved.");
-        const outlook = snapshot.demand.outlook_next_24h.filter(entry => entry.predicted_orders_next_24h !== null);
-        if (outlook.length && (wantsDemand || !wantsStock)) parts.push(`Demand in the next 24 hours: ${outlook.map(entry => `${entry.outlet} about ${Math.round(entry.predicted_orders_next_24h ?? 0)} orders`).join(", ")}.`);
-        else if (wantsDemand) parts.push("Demand forecast: waiting for enough transaction history.");
-        const alerts = snapshot.business_alerts.slice(0, 2);
-        if (alerts.length && (wantsAnomaly || !wantsStock)) parts.push(`Alerts: ${alerts.map(alert => alert.title).join("; ")}.`);
-        return { ok: true, answer: parts.join("\n").slice(0, 2400), period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
+        // Answer the exact question from the verified snapshot when no
+        // external model is configured. Never expose that implementation
+        // detail in the owner's chat and never return one generic summary
+        // for every question.
+        const answer = buildAgentAnswer(snapshot, args.message, args.history, periodLabel);
+        return { ok: true, answer: answer.slice(0, 4000), period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
       }
       return { ok: true, answer, period_label: periodLabel, scope_label: scopeLabel, freshness, tools_used: toolsUsed };
     }

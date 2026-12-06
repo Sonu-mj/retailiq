@@ -198,7 +198,7 @@ function fullAudit(snapshot: AgentSnapshot, periodLabel: string) {
   findings.push(`Full RetailIQ audit for ${periodLabel}: net sales ${inr(netSales)}, gross profit ${inr(grossProfit)}, operating costs ${inr(operatingCosts)}, net profit ${inr(netProfit)}.`);
   if (operatingCosts > grossProfit) findings.push(`Fixed-cost absorption is the main problem: operating costs exceed gross profit by ${inr(operatingCosts - grossProfit)}. Staff cost ${inr(snapshot.focused_period.expenses.staff_cost)} and rent ${inr(snapshot.focused_period.expenses.rent)} are the largest lines.`);
   if (worstOutlet) findings.push(`Worst outlet: ${worstOutlet.outlet}, net profit ${inr(worstOutlet.net_profit)} on ${inr(worstOutlet.net_sales)} net sales. Check its staff/rent allocation against sales first.`);
-  if (d?.weakest_products[0]) { const p = d.weakest_products[0]; findings.push(`Weakest product: ${p.product_name}, contribution after wastage ${inr(p.contribution_after_wastage)}, gross margin ${p.gross_margin_percent?.toFixed(1) ?? "unknown"}%. Check price, cost price, portioning and wastage.`); }
+  if (d?.weakest_products[0]) { const p = d.weakest_products[0]; findings.push(`Lowest-contribution product: ${p.product_name}, contribution after wastage ${inr(p.contribution_after_wastage)}, gross margin ${p.gross_margin_percent?.toFixed(1) ?? "unknown"}%. ${p.contribution_after_wastage < 0 ? "It is losing money after wastage." : "It is not losing money; it simply contributes the least."}`); }
   if (d && d.discounts.discount_amount > 0) findings.push(`Discounts leaked ${inr(d.discounts.discount_amount)} across ${d.discounts.discounted_bills} bills.`);
   if (snapshot.focused_period.sales.returns > 0) findings.push(`Returns were ${inr(snapshot.focused_period.sales.returns)}. Top reason: ${snapshot.focused_period.returns_by_reason[0]?.reason ?? "not recorded"}.`);
   if (snapshot.focused_period.wastage.total_cost > 0) findings.push(`Wastage was ${inr(snapshot.focused_period.wastage.total_cost)}. Top reason: ${snapshot.focused_period.wastage.by_reason[0]?.reason ?? "not recorded"}.`);
@@ -242,9 +242,15 @@ export function buildAgentAnswer(snapshot: AgentSnapshot, message: string, histo
   if (has(question, /full audit|audit.*business|find all problems|all problems|pinpoint|diagnose|diagnosis|what is wrong|whats wrong|improve profit|increase profit|action plan|what should i do|recommend|suggest.*improve|act like/)) {
     return fullAudit(snapshot, periodLabel);
   }
-  if (d && has(question, /product margin|worst product|weakest product|product profit|least profitable|low margin product|which product.*loss|product.*contribution/)) {
+  if (d && has(question, /product margin|worst product|weakest product|product profit|least profitable|low margin product|which product|product.*(loss|drag|hurt|down|weak|contribution|profit)/)) {
     const rows = d.weakest_products.slice(0, 5);
-    return rows.length ? `Weakest products for ${periodLabel} by contribution after wastage:\n${rows.map((row, index) => `${index + 1}. ${row.product_name}: contribution ${inr(row.contribution_after_wastage)}, net revenue ${inr(row.net_revenue)}, gross margin ${row.gross_margin_percent?.toFixed(1) ?? "unknown"}%, wastage ${inr(row.wastage)}`).join("\n")}` : `No product profitability data for ${periodLabel}.`;
+    if (!rows.length) return `No product profitability data for ${periodLabel}.`;
+    const losing = rows.filter(row => row.contribution_after_wastage < 0);
+    const lowMargin = d.high_revenue_low_margin_products[0];
+    const intro = losing.length
+      ? `${losing[0]?.product_name} is dragging profit down most: contribution after wastage ${inr(losing[0]?.contribution_after_wastage ?? 0)} on ${inr(losing[0]?.net_revenue ?? 0)} net revenue.`
+      : `No product is losing money after wastage in ${periodLabel}. The main profit drag is operating costs, not a loss-making product. Lowest contribution is ${rows[0]?.product_name} at ${inr(rows[0]?.contribution_after_wastage ?? 0)}${lowMargin ? `; lowest gross margin is ${lowMargin.product_name} at ${lowMargin.gross_margin_percent?.toFixed(1) ?? "unknown"}%` : ""}.`;
+    return `${intro}\nLowest-contribution products:\n${rows.map((row, index) => `${index + 1}. ${row.product_name}: contribution ${inr(row.contribution_after_wastage)}, net revenue ${inr(row.net_revenue)}, gross margin ${row.gross_margin_percent?.toFixed(1) ?? "unknown"}%, wastage ${inr(row.wastage)}`).join("\n")}`;
   }
   if (d && has(question, /category margin|category profit|worst category|best category/)) {
     return d.category_profitability.length ? `Category profitability for ${periodLabel}:\n${d.category_profitability.map((row, index) => `${index + 1}. ${row.category}: revenue ${inr(row.revenue)}, COGS ${inr(row.cogs)}, gross profit ${inr(row.gross_profit)}, margin ${row.gross_margin_percent?.toFixed(1) ?? "unknown"}%`).join("\n")}` : `No category profitability data for ${periodLabel}.`;

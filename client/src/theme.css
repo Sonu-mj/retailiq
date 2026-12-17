@@ -482,3 +482,10 @@ html[data-theme="light"]{--tint-green:#B9DCD3;--tint-blue:#D9E5F2;--tint-amber:#
 
 /* Offline billing pending-sync badge in the POS cart panel. */
 .offline-badge{margin:0 18px 12px;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--warm,#b54708) 14%,transparent);color:var(--warm,#b54708);font-size:11px;font-weight:800;line-height:1.4}
+
+/* App-wide offline / back-online signal banner below the topbar. */
+.offline-signal{position:fixed;top:64px;left:0;right:0;z-index:60;display:flex;align-items:center;justify-content:center;gap:9px;padding:10px 18px;font-size:13px;line-height:1.4;text-align:center;box-shadow:0 6px 18px rgba(0,0,0,.14)}
+.offline-signal.offline{background:#b54708;color:#fff}
+.offline-signal.online{background:#067647;color:#fff}
+.offline-signal strong{font-weight:850}
+@media(max-width:720px){.offline-signal{top:106px;font-size:12px;padding:9px 12px}}
